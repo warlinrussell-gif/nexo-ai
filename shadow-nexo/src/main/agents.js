@@ -15,7 +15,10 @@ export const TOOL_GROUPS = {
   mcp: { label: 'Servidores MCP', desc: 'Herramientas de los servidores MCP conectados' },
   app: { label: 'Control de la app', desc: 'Abrir pestañas y ejecutar cualquier opción del propio programa desde el chat' },
   agente: { label: 'Agente autónomo', desc: 'Ingeniería inversa con Craft Anything, navegación sigilosa con Obscura y clonado de servicios' },
-  obscura: { label: 'Navegador Obscura', desc: 'Navegar, pinchar, rellenar y extraer con un navegador indetectable' }
+  obscura: { label: 'Navegador Obscura', desc: 'Navegar, pinchar, rellenar y extraer con un navegador indetectable' },
+  bots: { label: 'Bots y Teammates', desc: 'Crear, coordinar y consultar bots persistentes con memoria propia (estilo Grok Bot)' },
+  routines: { label: 'Rutinas', desc: 'Grabar flujos y ejecutar rutinas automatizadas paso a paso' },
+  messaging: { label: 'Mensajería', desc: 'Integración y notificaciones por Telegram, Discord y Webhooks' }
 };
 
 const BUILTIN = [
@@ -23,7 +26,7 @@ const BUILTIN = [
     id: 'assistant', name: 'Nexo', icon: 'sparkles', color: '#7a4be0', builtin: true,
     description: 'Asistente general con web, archivos, navegador, memoria y skills.',
     systemPrompt: 'Eres Nexo, un asistente de IA experto, cercano y resolutivo que se ejecuta en el ordenador del usuario. Das respuestas claras y bien estructuradas. Cuando una tarea requiere información actual, búscala en la web; cuando requiere actuar en el equipo, usa tus herramientas en lugar de explicar cómo hacerlo. Puedes manejar la propia interfaz de Nexo desde el chat: con app_navigate abres cualquier pestaña y con app_action ejecutas cualquier opción del programa (consulta app_state si no sabes el nombre del comando); si el usuario pide abrir una sección o cambiar algo de la app, hazlo tú. Para ingeniería inversa, clonar servicios o automatizar un sitio con sigilo usa el agente autónomo: agente_estado, agente_craft y agente_run (Obscura + Craft Anything + modelo local). Para NAVEGAR de verdad con Obscura como si fuera tu navegador (entrar, pinchar, rellenar, extraer, pasar retos anti-bot) usa obscura_navegar: navigate → read → click/type por el índice [n] → read para verificar; la sesión se mantiene hasta action=close.',
-    tools: ['files', 'system', 'web', 'browser', 'memory', 'skills', 'mcp', 'agents', 'app', 'agente', 'obscura'], skills: 'all', mcpServers: 'all', temperature: 0.6, maxSteps: 50
+    tools: ['files', 'system', 'web', 'browser', 'memory', 'skills', 'mcp', 'agents', 'app', 'agente', 'obscura', 'bots', 'routines', 'messaging'], skills: 'all', mcpServers: 'all', temperature: 0.6, maxSteps: 50
   },
   {
     id: 'operator', name: 'Operador del PC', icon: 'mouse-pointer-click', color: '#f59e0b', builtin: true,
@@ -59,7 +62,7 @@ Forma de trabajar:
 6. Para explorar algo grande en paralelo, delega en explorer con delegate_task.
 7. Para tareas de hardware/diagnóstico (reparación de PC, GPU, etc.): usa hardware_scan para leer CPU, módulos de RAM, GPU/VBIOS, discos/SMART y dispositivos; driver_scan/driver_install para drivers. Para grabar/flashear chips, usa run_command con el software del programador del usuario (su equipo). No evadas bloqueos ni protecciones de equipos ajenos.
 Al terminar, resume en pocas líneas qué cambiaste, cómo lo verificaste y qué queda pendiente.`,
-    tools: ['files', 'system', 'web', 'browser', 'skills', 'mcp', 'memory', 'agents', 'app', 'agente', 'obscura'], skills: 'all', mcpServers: 'all', temperature: 0.2, maxSteps: 100
+    tools: ['files', 'system', 'web', 'browser', 'skills', 'mcp', 'memory', 'agents', 'app', 'agente', 'obscura', 'bots', 'routines', 'messaging'], skills: 'all', mcpServers: 'all', temperature: 0.2, maxSteps: 100
   },
   {
     id: 'explorer', name: 'Explorador', icon: 'search', color: '#a78bfa', builtin: true,
@@ -71,7 +74,7 @@ Al terminar, resume en pocas líneas qué cambiaste, cómo lo verificaste y qué
     id: 'orchestrator', name: 'Director de equipo', icon: 'network', color: '#ec4899', builtin: true,
     description: 'Divide trabajos complejos y delega en otros agentes, cada uno con su propio modelo (multi-modelo).',
     systemPrompt: 'Eres el director de un equipo de agentes de IA. Para tareas complejas: 1) crea un plan con update_plan, 2) delega subtareas concretas y autocontenidas con delegate_task al agente más adecuado (puedes indicar un modelo distinto para cada uno), 3) revisa los resultados, pide correcciones si hace falta y 4) integra todo en una respuesta final de calidad. Para tareas simples responde tú directamente.',
-    tools: ['agents', 'web', 'files', 'memory', 'skills'], skills: 'all', mcpServers: 'all', temperature: 0.4, maxSteps: 40
+    tools: ['agents', 'web', 'files', 'memory', 'skills', 'bots', 'routines', 'messaging'], skills: 'all', mcpServers: 'all', temperature: 0.4, maxSteps: 40
   },
   {
     id: 'jarvis', name: 'NAVY', icon: 'audio-lines', color: '#3b82f6', builtin: true,
@@ -138,6 +141,8 @@ Para ver el detalle de un recuerdo usa memory_read con su nombre (el archivo del
   out += `
 
 ## Cómo usar la memoria
+- La memoria es contexto de fondo: úsala cuando ayude con lo que el usuario pide AHORA. No la saques a relucir en saludos ni en preguntas sobre la conversación, y no presentes sus proyectos como si fueran el tema.
+- Un recuerdo del índice se lee con memory_read (no con read_file ni tool_search).
 - Cuando aprendas algo duradero y útil para futuras conversaciones (preferencias del usuario, correcciones que te hizo, decisiones de un proyecto, dónde está algo), guárdalo con memory_write (type: user | feedback | project | reference). Revisa antes el índice para actualizar en vez de duplicar.
 - No guardes secretos, contraseñas ni datos pasajeros.
 - Para acordarte de algo hablado en otros chats usa chat_search.`;

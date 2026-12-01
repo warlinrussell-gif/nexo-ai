@@ -144,7 +144,7 @@ class McpManager extends EventEmitter {
       for (const t of c.tools) {
         const name = `mcp__${sanitize(s.name)}__${sanitize(t.name)}`.slice(0, 64);
         out.push({
-          name, group: 'mcp', risk: s.trusted ? 'read' : 'exec', server: s.name,
+          name, short: sanitize(t.name), group: 'mcp', risk: s.trusted ? 'read' : 'exec', server: s.name,
           description: `[MCP · ${s.name}] ${t.description || t.name}`.slice(0, 1024),
           parameters: t.inputSchema && t.inputSchema.type ? t.inputSchema : { type: 'object', properties: {} },
           run: async (args) => this.callTool(s.id, t.name, args)

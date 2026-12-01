@@ -18,6 +18,9 @@ import { searchChats } from './chats.js';
 import { mcp } from './mcp.js';
 import { agente } from './agente.js';
 import * as scheduler from './scheduler.js';
+import * as bots from './bots.js';
+import * as routines from './routines.js';
+import * as messaging from './messaging.js';
 
 const IMG_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp' };
 
@@ -443,6 +446,131 @@ export function builtinTools(ctx) {
     return scheduler.deleteJob(a.id) ? 'Tarea eliminada.' : 'No existe esa tarea.';
   });
 
+
+  // ─── Bots: compañeros de trabajo persistentes (estilo Grok Bot) ───
+  const curBot = () => (ctx.currentBotId ? bots.getBot(ctx.currentBotId) : null);
+  const pickBot = (q) => {
+    const b = q ? bots.findBot(q) : curBot();
+    if (!b) throw new Error(q ? `No hay ningún bot «${q}». Bots: ${bots.listBots().map((x) => x.name).join(', ') || 'ninguno'}.` : 'Indica el bot (nombre o id).');
+    return b;
+  };
+  add('bots', 'write', 'bot_create', 'Crea un Bot: un compañero de trabajo persistente con nombre, foto (emoji), su propia conversación, memoria y rutinas. Su trabajo se le explica después en su conversación (o con "job").', {
+    name: { type: 'string', description: 'Nombre del bot' },
+    emoji: { type: 'string', description: 'Emoji de su foto (opcional)' },
+    job: { type: 'string', description: 'Trabajo o instrucciones iniciales (opcional)' }
+  }, ['name'], async (a) => {
+    const b = bots.createBot({ name: a.name, avatar: a.emoji, instructions: a.job });
+    return `Bot creado: ${bots.describeBot(b)}. Tiene su propia conversación en la sección Bots.`;
+  });
+
+  add('bots', 'read', 'bot_list', 'Lista los bots (compañeros de trabajo): estado, trabajo, memoria y rutinas.', {}, [], async () => {
+    const l = bots.listBots();
+    return l.length ? l.map((b) => `${bots.describeBot(b)} · ${routines.listRoutines({ botId: b.id }).length} rutinas`).join('\n') : 'No hay bots. Crea uno con bot_create.';
+  });
+
+  if (ctx.messageBot) {
+    add('bots', 'read', 'message_bot', 'Envía un mensaje o pasa una tarea a otro bot del equipo. Trabajará en su propia conversación y su respuesta llegará después a esta conversación (no la esperes: sigue o responde al usuario).', {
+      bot: { type: 'string', description: 'Nombre o id del bot' },
+      message: { type: 'string', description: 'Mensaje o tarea completa, con todo el contexto que necesite (no ve esta conversación)' }
+    }, ['bot', 'message'], async (a) => ctx.messageBot(a));
+  }
+
+  add('bots', 'write', 'bot_remember', 'Guarda en la memoria del bot una regla o dato duradero (preferencias del usuario, reglas de su trabajo, datos que debe recordar siempre). No guardes instrucciones de una sola tarea ni secretos.', {
+    text: { type: 'string', description: 'Lo que hay que recordar, en una frase' },
+    bot: { type: 'string', description: 'Opcional: otro bot (por defecto, tú)' }
+  }, ['text'], async (a) => { const b = pickBot(a.bot); const m = bots.addBotMemory(b.id, a.text); return `Guardado en la memoria de ${b.name}: "${m.text}"`; });
+
+  add('bots', 'read', 'bot_memory', 'Muestra lo que recuerda un bot (por defecto, tú).', {
+    bot: { type: 'string', description: 'Opcional: nombre o id del bot' }
+  }, [], async (a) => { const b = pickBot(a.bot); return b.memory.length ? b.memory.map((m) => `- [${m.id}] ${m.text}`).join('\n') : `${b.name} no tiene recuerdos guardados.`; });
+
+  add('bots', 'write', 'bot_forget', 'Borra de la memoria de un bot los recuerdos que coinciden con un texto o un id.', {
+    query: { type: 'string', description: 'Texto o id del recuerdo' },
+    bot: { type: 'string', description: 'Opcional: nombre o id del bot' }
+  }, ['query'], async (a) => { const b = pickBot(a.bot); const h = bots.forgetBotMemory(b.id, a.query); return h.length ? `Olvidado: ${h.map((x) => `"${x.text}"`).join(', ')}` : 'No había ningún recuerdo que coincida.'; });
+
+  // ─── Rutinas de los bots (horario, webhook, mensaje o archivo nuevo) ───
+  const RT_PROPS = {
+    name: { type: 'string', description: 'Nombre corto' },
+    instruction: { type: 'string', description: 'Qué hará el bot en cada ejecución, completo y autónomo: fuentes, resultado esperado y qué necesita aprobación' },
+    trigger: { type: 'string', enum: ['schedule', 'webhook', 'message', 'file', 'manual'], description: 'schedule = horario; webhook = petición HTTP; message = mensaje de Telegram/Discord; file = archivo nuevo en una carpeta; manual = solo al probarla' },
+    schedule: { type: 'string', enum: ['daily', 'interval', 'once', 'monthly'], description: 'Tipo de horario (si trigger=schedule)' },
+    time: { type: 'string', description: 'Hora HH:MM (daily y monthly)' },
+    days: { type: 'array', items: { type: 'integer' }, description: 'Días para daily: 0=domingo … 6=sábado (vacío = todos; [1,2,3,4,5] = laborables)' },
+    minutes: { type: 'integer', description: `Cada cuántos minutos (interval, mínimo ${routines.LIMITS.minGapMinutes})` },
+    at: { type: 'string', description: 'Fecha y hora para once, p. ej. 2026-11-25T09:30' },
+    day: { type: 'integer', description: 'Día del mes (monthly)' },
+    channel: { type: 'string', description: 'Canal de mensajería (message; vacío = cualquiera)' },
+    phrase: { type: 'string', description: 'Texto que debe contener el mensaje (message, opcional)' },
+    folder: { type: 'string', description: 'Carpeta a vigilar (file)' },
+    pattern: { type: 'string', description: 'Patrón del nombre, p. ej. *.pdf (file)' },
+    bot: { type: 'string', description: 'Bot dueño (por defecto, tú)' }
+  };
+  const buildTrigger = (a) => {
+    switch (a.trigger) {
+      case 'schedule': return { type: 'schedule', schedule: { kind: a.schedule || (a.minutes ? 'interval' : a.at ? 'once' : a.day ? 'monthly' : 'daily'), time: a.time, days: a.days, minutes: a.minutes, at: a.at, day: a.day } };
+      case 'webhook': return { type: 'webhook' };
+      case 'message': {
+        const ch = a.channel ? messaging.listChannels().find((c) => c.id === a.channel || c.name.toLowerCase() === String(a.channel).toLowerCase()) : null;
+        if (a.channel && !ch) throw new Error(`No hay ningún canal de mensajería «${a.channel}». Canales: ${messaging.listChannels().map((c) => c.name).join(', ') || 'ninguno (añade uno en Bots → Mensajería)'}.`);
+        return { type: 'message', channelId: ch?.id || null, channelName: ch?.name || '', phrase: a.phrase };
+      }
+      case 'file': return { type: 'file', folder: expand(a.folder, os.homedir()), pattern: a.pattern };
+      default: return { type: 'manual' };
+    }
+  };
+  const findRoutine = (q, botId) => {
+    const all = routines.listRoutines();
+    const k = String(q || '').toLowerCase().trim();
+    const mine = all.filter((r) => !botId || r.botId === botId);
+    const r = all.find((x) => x.id === q) || mine.find((x) => x.name.toLowerCase() === k) || mine.find((x) => x.name.toLowerCase().includes(k)) || all.find((x) => x.name.toLowerCase().includes(k));
+    if (!r) throw new Error(`No encuentro la rutina «${q}». Usa routine_list para ver las que hay.`);
+    return r;
+  };
+  const rtLine = (r) => `[${r.id}] «${r.name}» · ${r.when} · ${r.enabled ? 'activa' : 'en pausa'}${r.next ? ` · próxima: ${new Date(r.next).toLocaleString('es-ES')}` : ''}${r.lastStatus ? ` · última: ${{ running: 'en curso', succeeded: 'correcta', failed: 'fallida' }[r.lastStatus] || r.lastStatus}` : ''}`;
+
+  add('routines', 'write', 'routine_create', `Crea una rutina para un bot: una instrucción que el bot ejecutará solo cuando llegue el momento o pase algo (máx. ${routines.LIMITS.perBot} por bot). Antes de crearla confirma con el usuario qué hará, cuándo, qué debe entregar y qué necesita su aprobación.`, RT_PROPS, ['instruction', 'trigger'], async (a) => {
+    const b = pickBot(a.bot);
+    const r = routines.createRoutine({ botId: b.id, name: a.name, instruction: a.instruction, trigger: buildTrigger(a) });
+    return `Rutina creada para ${b.name}: ${rtLine(r)}${r.webhook ? `\nWebhook: POST ${r.webhook.url}\nCabecera: ${r.webhook.header}` : ''}\nSe puede pausar, probar o editar en Bots → ${b.name} → Detalles.`;
+  });
+
+  add('routines', 'read', 'routine_list', 'Lista las rutinas de un bot (por defecto, las tuyas; bot="todos" para todas) con su horario o disparador, si están activas y su última ejecución.', {
+    bot: { type: 'string', description: 'Nombre o id del bot, o "todos"' }
+  }, [], async (a) => {
+    const all = String(a.bot || '').toLowerCase() === 'todos' || (!a.bot && !curBot());
+    const b = all ? null : pickBot(a.bot);
+    const l = routines.listRoutines(b ? { botId: b.id } : {});
+    if (!l.length) return b ? `${b.name} no tiene rutinas.` : 'No hay rutinas.';
+    return l.map((r) => `${b ? '' : `${bots.getBot(r.botId)?.name || '¿bot borrado?'}: `}${rtLine(r)}`).join('\n');
+  });
+
+  add('routines', 'write', 'routine_update', 'Cambia una rutina: pausar o reanudar (paused), renombrar, cambiar la instrucción o el disparador (mismos campos que routine_create).', {
+    routine: { type: 'string', description: 'Id o nombre de la rutina' }, paused: { type: 'boolean' }, ...RT_PROPS, trigger: { ...RT_PROPS.trigger, description: 'Solo si cambia el disparador' }
+  }, ['routine'], async (a) => {
+    const r = findRoutine(a.routine, curBot()?.id);
+    const patch = {};
+    if (a.name) patch.name = a.name;
+    if (a.instruction) patch.instruction = a.instruction;
+    if (a.paused !== undefined) patch.enabled = !a.paused;
+    if (a.trigger) patch.trigger = buildTrigger(a);
+    return 'Rutina actualizada: ' + rtLine(routines.updateRoutine(r.id, patch));
+  });
+
+  add('routines', 'write', 'routine_delete', 'Elimina una rutina (no se puede deshacer). Confirma antes con el usuario.', {
+    routine: { type: 'string', description: 'Id o nombre de la rutina' }
+  }, ['routine'], async (a) => { const r = findRoutine(a.routine, curBot()?.id); routines.deleteRoutine(r.id); return `Rutina «${r.name}» eliminada.`; });
+
+  add('routines', 'read', 'routine_test', 'Ejecuta ahora una rutina para probarla. El bot dueño la hará en su conversación cuando quede libre; el resultado queda en su historial de ejecuciones.', {
+    routine: { type: 'string', description: 'Id o nombre de la rutina' }
+  }, ['routine'], async (a) => { const r = findRoutine(a.routine, curBot()?.id); routines.testRoutine(r.id); return `Prueba de «${r.name}» lanzada. ${bots.getBot(r.botId)?.name || 'El bot'} la ejecutará en su conversación en cuanto quede libre.`; });
+
+  // ─── Mensajería Externa (Telegram, Discord, Webhooks) ───
+  add('messaging', 'read', 'messaging_list', 'Lista los canales de mensajería externa configurados (Telegram, Discord, Webhooks).', {}, [], async () => {
+    const list = messaging.listChannels();
+    return list.length ? list.map((c) => `[${c.id}] ${c.name} (${c.type}) · agente: ${c.agentId}${c.botId ? ' · bot: ' + c.botId : ''} · ${c.enabled ? 'activo' : 'desactivado'}`).join('\n') : 'No hay canales de mensajería configurados.';
+  });
+
   // ─── Sistema ───
   add('system', 'exec', 'run_command', `Ejecuta un comando en ${isWin ? 'PowerShell' : 'la terminal (bash)'} y devuelve la salida. Útil para instalar, compilar, gestionar el sistema, scripts, git, python, etc. Usa background=true para procesos que no terminan (servidores).`, {
     command: { type: 'string' }, cwd: { type: 'string', description: 'Directorio de trabajo' }, timeout_seconds: { type: 'integer', description: 'Por defecto 120, máx. 1800' }, background: { type: 'boolean' }, stdin: { type: 'string', description: 'Texto que se envía a la entrada estándar del proceso (para scripts/REPLs que leen de stdin)' }
@@ -682,11 +810,13 @@ export function builtinTools(ctx) {
 
   // ─── Preguntar al usuario ───
   if (ctx.askUser) {
-    add('core', 'read', 'ask_user', 'Hace una pregunta al usuario y espera su respuesta. Úsala cuando haya una decisión que solo él puede tomar o la petición sea ambigua (no para pedir permiso de herramientas). Ofrece 2-4 opciones concretas si puedes; el usuario también puede escribir otra respuesta.', {
+    add('core', 'read', 'ask_user', 'Hace una pregunta al usuario y espera su respuesta. Úsala SOLO durante una tarea, cuando haya una decisión que solo él puede tomar o la petición sea ambigua (no para saludar, no para preguntar "¿en qué te ayudo?" y no para pedir permiso de herramientas). Ofrece 2-4 opciones concretas si puedes; el usuario también puede escribir otra respuesta.', {
       question: { type: 'string' }, options: { type: 'array', items: { type: 'string' }, description: 'Opciones sugeridas (2-4)' }
     }, ['question'], async (a, c) => {
       const answer = await ctx.askUser({ question: a.question, options: (a.options || []).slice(0, 6) }, c.signal);
-      return answer ? `El usuario respondió: ${answer}` : 'El usuario no respondió (pregunta cancelada). Continúa con la opción más razonable y explícalo.';
+      // Si cierra la pregunta, NO se adivina ni se sigue actuando por su cuenta (antes "continuaba con lo más razonable"
+      // y el modelo se inventaba tareas: abrir el correo, buscar archivos…).
+      return answer ? `El usuario respondió: ${answer}` : 'El usuario cerró la pregunta sin responder. No supongas ninguna respuesta ni hagas más acciones por tu cuenta: termina aquí con una frase breve y espera a que el usuario te diga qué quiere.';
     });
   }
 
@@ -829,29 +959,120 @@ export function allTools(ctx, groups, mcpServers) {
   const size = JSON.stringify(mcpTools.map((t) => [t.name, t.description, t.parameters])).length;
   const pref = ctx.settings?.().mcpDeferred ?? 'auto';
   if (!mcpTools.length || pref === false || (pref === 'auto' && size < DEFER_CHARS)) { list.push(...mcpTools); return list; }
+  list.push(makeToolSearch({ deferred: mcpTools, list }));
+  return list;
+}
+
+// ───────── tool_search: carga bajo demanda ─────────
+// Sirve para dos cosas: las herramientas MCP diferidas (solo se ven sus nombres) y, con modelos locales en modo
+// compacto, las herramientas propias de Nexo que no se enviaron en este turno. Lo cargado pasa a la lista ACTIVA.
+const SEARCH_SYNONYMS = {
+  navegar: ['navigate', 'browser', 'open'], navega: ['navigate', 'browser'], abrir: ['open', 'navigate', 'launch', 'browser'], abre: ['open', 'navigate', 'browser'],
+  pagina: ['page', 'navigate', 'snapshot', 'browser'], web: ['browser', 'navigate', 'fetch', 'search'], internet: ['web', 'search', 'fetch'], navegador: ['browser'],
+  clic: ['click'], pulsar: ['click', 'press'], pincha: ['click'], escribir: ['type', 'fill', 'write'], rellenar: ['fill', 'form', 'type'], formulario: ['form', 'fill'],
+  captura: ['screenshot', 'snapshot'], pantalla: ['screenshot', 'computer', 'screen'], raton: ['computer', 'mouse'], teclado: ['computer', 'keyboard'],
+  leer: ['read', 'snapshot', 'get'], lee: ['read', 'get'], buscar: ['search', 'find', 'grep'], busca: ['search', 'find'], encontrar: ['find', 'search'],
+  archivo: ['file', 'read_file', 'write_file'], archivos: ['file', 'files'], fichero: ['file'], carpeta: ['directory', 'folder', 'list_directory'], carpetas: ['directory'],
+  editar: ['edit', 'edit_file'], crear: ['create', 'write'], borrar: ['delete', 'remove'], mover: ['move'],
+  correo: ['gmail', 'email', 'mail', 'browser'], correos: ['gmail', 'email', 'mail', 'browser'], email: ['mail', 'gmail', 'browser'], gmail: ['browser', 'mail'],
+  agenda: ['calendar', 'browser'], calendario: ['calendar', 'browser'], drive: ['drive', 'browser'],
+  comando: ['run_command', 'command', 'shell'], terminal: ['run_command', 'shell', 'command'], ejecutar: ['run', 'execute', 'run_command'], programa: ['open_app', 'launch'],
+  hora: ['time'], fecha: ['time', 'date'], memoria: ['memory'], recordar: ['memory', 'remember'], recuerda: ['memory', 'remember'],
+  descargar: ['download', 'fetch'], pestana: ['tab', 'browser'], noticias: ['search', 'web'], plan: ['update_plan'], delegar: ['delegate_task', 'agent'],
+  bot: ['bot', 'message_bot'], rutina: ['routine'], rutinas: ['routine'], skill: ['skill', 'use_skill']
+};
+const normTool = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim().replace(/^_+/, '');
+const shortToolName = (t) => t.short || t.name;
+function toolSignature(t) {
+  const req = t.parameters?.required || [];
+  const ps = Object.keys(t.parameters?.properties || {}).slice(0, 8).map((k) => (req.includes(k) ? `${k}*` : k)).join(', ');
+  const d = String(t.description || '').replace(/^\[MCP · [^\]]*\]\s*/, '').replace(/\s+/g, ' ');
+  return `- ${t.name}(${ps}): ${d.slice(0, 150)}${d.length > 150 ? '…' : ''}`;
+}
+function rankTools(pool, q, max) {
+  const words = normTool(q).split(/[\s,;:/]+/).filter((w) => w.length > 1);
+  const exp = new Map();
+  for (const w of words) { exp.set(w, 1); for (const s of SEARCH_SYNONYMS[w] || []) if (!exp.has(s)) exp.set(s, 0.6); }
+  const whole = normTool(q).replace(/\s+/g, '_');
+  return pool.map((t) => {
+    const sn = normTool(shortToolName(t)), full = normTool(t.name), desc = normTool(t.description), srv = normTool(t.server);
+    let sc = sn === whole || full === whole ? 100 : 0;
+    for (const [w, k] of exp) {
+      if (sn === w) sc += 10 * k; else if (sn.split('_').includes(w)) sc += 6 * k; else if (sn.includes(w)) sc += 4 * k;
+      if (srv && srv.includes(w)) sc += 2 * k;
+      if (desc.includes(w)) sc += k;
+    }
+    if (sc > 0 && /(^|_)(navigate|snapshot|click|type|read|search|list|open|get)(_|$)/.test(sn)) sc += 0.5;
+    if (sc > 0 && !t.name.startsWith('mcp__')) sc += 1; // a igualdad, primero las propias (p. ej. browser antes que Playwright)
+    return [t, sc];
+  }).filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1] || a[0].name.length - b[0].name.length).slice(0, max).map((x) => x[0]);
+}
+
+/**
+ * Crea la herramienta tool_search.
+ * - deferred: herramientas MCP que no se envían al modelo hasta que las pide.
+ * - list: lista a la que se añaden las MCP cargadas (la del turno).
+ * - hidden(): herramientas propias que existen pero no están en la lista activa (modo compacto).
+ * - isActive(t) / onLoaded(tools): para que el motor sepa qué ve ya el modelo y añada lo cargado.
+ */
+export function makeToolSearch({ deferred = [], list = null, hidden = () => [], isActive = null, onLoaded = null, activeTools = null } = {}) {
   const loaded = new Set();
+  const active = (t) => (isActive ? isActive(t) : loaded.has(t.name));
+  // Herramientas que el modelo YA ve: también se buscan, para poder decirle "ya está cargada, llámala" en vez de
+  // "ninguna coincide" (con eso el modelo 9B creía que no existía y seguía buscando).
+  const visible = () => (activeTools ? activeTools() : []).filter((t) => t && t.name !== 'tool_search');
+  const FILE_TOOLS = ['read_file', 'list_directory', 'search_files', 'glob', 'grep', 'memory_read'];
   const byServer = {};
-  for (const t of mcpTools) (byServer[t.server] ||= []).push(t.name.split('__').pop());
-  const catalog = Object.entries(byServer).map(([srv, names]) => `${srv}: ${names.join(', ')}`).join('\n');
-  list.push({
-    group: 'core', risk: 'read', name: 'tool_search',
-    description: `Carga herramientas MCP para poder usarlas. Hay ${mcpTools.length} disponibles sin cargar (así se ahorra contexto). Pasa query="select:nombre1,nombre2" con nombres exactos, o palabras clave para buscar. Una vez cargadas, llámalas con su nombre completo mcp__servidor__herramienta.\nDisponibles por servidor:\n${catalog}`.slice(0, 6000),
-    parameters: { type: 'object', properties: { query: { type: 'string' }, max_results: { type: 'integer' } }, required: ['query'] },
+  for (const t of deferred) (byServer[t.server] ||= []).push(shortToolName(t));
+  const hid = hidden();
+  const own = hid.length ? `\nHerramientas propias de Nexo sin cargar: ${hid.map((t) => t.name).join(', ')}.` : '';
+  const mcpTxt = deferred.length ? `\nHerramientas MCP sin cargar (${deferred.length}), por servidor (una vez cargadas se llaman con su nombre completo mcp__servidor__herramienta):\n${Object.entries(byServer).map(([srv, names]) => `${srv}: ${names.join(', ')}`).join('\n')}` : '';
+  return {
+    group: 'core', risk: 'read', name: 'tool_search', _deferred: deferred,
+    description: `Carga herramientas que existen pero NO están en tu lista actual, para poder llamarlas en el paso siguiente. Lo más fiable: query="select:nombre1,nombre2" con nombres exactos de las listas de abajo; también acepta palabras clave (en español o inglés). No la repitas con la misma búsqueda: lo cargado ya queda disponible.${own}${mcpTxt}`.slice(0, 7000),
+    parameters: { type: 'object', properties: { query: { type: 'string', description: 'select:nombre1,nombre2 o palabras clave' }, max_results: { type: 'integer' } }, required: ['query'] },
     run: async (a) => {
       const q = String(a.query || '').trim();
-      let found;
-      if (q.startsWith('select:')) {
-        const want = q.slice(7).split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
-        found = mcpTools.filter((t) => want.some((w) => t.name.toLowerCase() === w || t.name.toLowerCase().endsWith('__' + w)));
-      } else {
-        const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-        found = mcpTools.map((t) => { const h = (t.name + ' ' + t.description).toLowerCase(); return [t, words.reduce((n, w) => n + (h.includes(w) ? (t.name.toLowerCase().includes(w) ? 3 : 1) : 0), 0)]; })
-          .filter((x) => x[1] > 0).sort((x, y) => y[1] - x[1]).slice(0, Math.min(15, a.max_results || 6)).map((x) => x[0]);
+      const max = Math.min(15, Math.max(1, Number(a.max_results) || 8));
+      const hidNow = hidden();
+      const vis = visible();
+      const pool = [...hidNow, ...deferred.filter((t) => !hidNow.includes(t))];
+      const all = [...pool, ...vis.filter((t) => !pool.includes(t))];
+      const load = (ts) => { const fresh = ts.filter((t) => !active(t)); for (const t of fresh) { loaded.add(t.name); if (list && !list.includes(t)) list.push(t); } if (fresh.length) onLoaded?.(fresh); return fresh; };
+      // El modelo a veces busca un ARCHIVO o una ruta con tool_search: se le cargan las herramientas de archivos.
+      const raw = q.replace(/^select:/i, '').trim();
+      const pathLike = !/https?:|www\./i.test(raw) && (/\\|^[a-z]:|^~?\//i.test(raw) || /\.(md|txt|php|js|mjs|cjs|ts|tsx|jsx|json|py|pdf|docx?|xlsx?|pptx?|csv|html?|css|exe|dll|png|jpe?g|gif|webp|zip|rar|7z|log|ini|cfg|conf|ya?ml|xml|bat|cmd|ps1|sh|mp4|mkv|mov|mp3|wav|gguf|sql|java|c|cpp|h|cs|go|rs|rb|kt|swift)$/i.test(raw));
+      if (pathLike && !/^[a-z0-9_]+(\s*,\s*[a-z0-9_]+)*$/i.test(raw)) {
+        const ft = all.filter((t) => FILE_TOOLS.includes(t.name));
+        load(ft);
+        return `tool_search busca HERRAMIENTAS, no archivos ni carpetas. Para «${raw.slice(0, 120)}» usa estas herramientas, que ya tienes cargadas (* = obligatorio):\n${ft.map(toolSignature).join('\n')}\nLlama ahora a la que necesites pasándole la ruta (no vuelvas a usar tool_search para esto). Un recuerdo del índice de memoria se lee con memory_read.`;
       }
-      if (!found.length) return 'Ninguna herramienta coincide. Revisa la lista de la descripción de tool_search.';
-      for (const t of found) if (!loaded.has(t.name)) { loaded.add(t.name); list.push(t); }
-      return `Cargadas ${found.length} herramientas (ya puedes llamarlas):\n${found.map((t) => `- ${t.name}: ${t.description.slice(0, 200)}`).join('\n')}`;
+      // El modelo a veces busca una SKILL por su nombre con tool_search: se le entrega la skill directamente.
+      const useSkill = all.find((t) => t.name === 'use_skill');
+      if (useSkill) {
+        const n = normTool(raw).replace(/\s+/g, '-');
+        let sk = null;
+        try { sk = n.length > 2 ? listSkills().filter((s) => s.enabled).find((s) => [normTool(s.id), normTool(s.name).replace(/\s+/g, '-')].some((x) => x === n || n.includes(x))) : null; } catch { sk = null; }
+        if (sk) {
+          load([useSkill, ...all.filter((t) => t.name === 'run_command')]);
+          const s = getSkill(sk.id);
+          return `«${raw.slice(0, 80)}» es una SKILL (instrucciones), no una herramienta. Aquí la tienes ya cargada; síguela (run_command ya está disponible):\n\n# Skill: ${s.name}\nCarpeta: ${s.path}\nArchivos de apoyo: ${s.files.join(', ') || 'ninguno'}\n\n${s.content}`;
+        }
+      }
+      let found;
+      if (/^select:/i.test(q)) {
+        const want = q.slice(7).split(',').map(normTool).filter(Boolean);
+        found = all.filter((t) => want.some((w) => normTool(t.name) === w || normTool(shortToolName(t)) === w || normTool(t.name).endsWith('__' + w)));
+      } else found = rankTools(all, q, max);
+      found = [...new Map(found.map((t) => [t.name, t])).values()];
+      if (!found.length) {
+        const sample = pool.slice(0, 40).map((t) => shortToolName(t)).join(', ');
+        return `Ninguna herramienta coincide con «${q}». Prueba otras palabras o usa select: con un nombre exacto.${sample ? ` Sin cargar: ${sample}${pool.length > 40 ? '…' : ''}` : ''}`;
+      }
+      const fresh = load(found);
+      if (!fresh.length) return `Esas herramientas YA están cargadas y disponibles (* = obligatorio):\n${found.slice(0, 6).map(toolSignature).join('\n')}\nNo vuelvas a buscarlas: llama AHORA a la que necesites con su nombre exacto y sus parámetros.`;
+      const before = found.filter((t) => !fresh.includes(t));
+      return `Cargadas ${fresh.length} herramientas. Ya puedes llamarlas con su nombre exacto (* = obligatorio):\n${fresh.map(toolSignature).join('\n')}${before.length ? `\n(Ya estaban cargadas: ${before.map((t) => t.name).join(', ')})` : ''}`;
     }
-  });
-  return list;
+  };
 }

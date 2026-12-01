@@ -45,7 +45,7 @@ export function upsertProvider(data) {
     st.list.push(p);
   }
   for (const k of ['name', 'baseUrl', 'enabled', 'customModels', 'models', 'hiddenModels', 'format', 'headers', 'ctx']) if (data[k] !== undefined) p[k] = data[k];
-  if (data.apiKey !== undefined && data.apiKey !== 'â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢') p.apiKey = encrypt(data.apiKey);
+  if (data.apiKey !== undefined && data.apiKey !== '••••••••') p.apiKey = encrypt(data.apiKey);
   save('providers', st, true);
   return { ...p, apiKey: undefined, hasKey: !!p.apiKey };
 }
@@ -95,13 +95,13 @@ export async function testProvider(id) {
   return { ok: true, count: models.length, ms: Date.now() - t };
 }
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ ConversiÃ³n de mensajes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ───────────────── Conversión de mensajes ─────────────────
 function toOpenAIMessages(messages, { vision = true } = {}) {
   const out = [];
   let pendingImages = [];
   const flushImages = () => {
     if (!pendingImages.length) return;
-    out.push({ role: 'user', content: [{ type: 'text', text: '[ImÃ¡genes devueltas por las herramientas anteriores]' }, ...pendingImages.map((im) => ({ type: 'image_url', image_url: { url: `data:${im.mime};base64,${im.data}` } }))] });
+    out.push({ role: 'user', content: [{ type: 'text', text: '[Imágenes devueltas por las herramientas anteriores]' }, ...pendingImages.map((im) => ({ type: 'image_url', image_url: { url: `data:${im.mime};base64,${im.data}` } }))] });
     pendingImages = [];
   };
   for (const m of messages) {
@@ -114,7 +114,7 @@ function toOpenAIMessages(messages, { vision = true } = {}) {
           if (c.type === 'text') parts.push({ type: 'text', text: c.text });
           else if (c.type === 'image') {
             if (vision) parts.push({ type: 'image_url', image_url: { url: `data:${c.mime};base64,${c.data}` } });
-            else parts.push({ type: 'text', text: '[Imagen adjunta omitida: este modelo no admite visiÃ³n]' });
+            else parts.push({ type: 'text', text: '[Imagen adjunta omitida: este modelo no admite visión]' });
           }
         }
         out.push({ role: 'user', content: parts.every((p) => p.type === 'text') ? parts.map((p) => p.text).join('\n\n') : parts });
@@ -133,6 +133,13 @@ function toOpenAIMessages(messages, { vision = true } = {}) {
     }
   }
   flushImages();
+  // Las plantillas de Qwen 3.x fallan («No user query found in messages», HTTP 500) si, tras recortar o compactar el
+  // contexto, no queda ningún mensaje de usuario de texto: se añade uno mínimo justo después del sistema.
+  const realUser = (m) => m.role === 'user' && (typeof m.content === 'string' ? !/^\s*<tool_response>[\s\S]*<\/tool_response>\s*$/.test(m.content) : (m.content || []).some((p) => p.type === 'text' && p.text?.trim()));
+  if (out.length && !out.some(realUser)) {
+    const at = out.findIndex((m) => m.role !== 'system');
+    out.splice(at < 0 ? out.length : at, 0, { role: 'user', content: '(Continúa con la tarea en curso.)' });
+  }
   return out;
 }
 
@@ -193,9 +200,17 @@ class ThinkSplitter {
     this.buf += text;
     while (this.buf) {
       if (!this.inThink) {
-        const i = this.buf.indexOf('<think>');
+        // Qwen a veces escribe un </think> suelto en la respuesta (la plantilla ya había abierto el bloque): se quita.
+        const j = this.buf.indexOf('</think>');
+        const i0 = this.buf.indexOf('<think>');
+        if (j !== -1 && (i0 === -1 || j < i0)) {
+          if (j > 0) out.push({ type: 'text', delta: this.buf.slice(0, j) });
+          this.buf = this.buf.slice(j + 8).replace(/^\s*\n/, '');
+          continue;
+        }
+        const i = i0;
         if (i === -1) {
-          const keep = partialTag(this.buf, '<think>');
+          const keep = Math.max(partialTag(this.buf, '<think>'), partialTag(this.buf, '</think>'));
           if (this.buf.length - keep > 0) out.push({ type: 'text', delta: this.buf.slice(0, this.buf.length - keep) });
           this.buf = this.buf.slice(this.buf.length - keep);
           break;
@@ -220,6 +235,124 @@ class ThinkSplitter {
 }
 function partialTag(s, tag) { for (let k = Math.min(tag.length - 1, s.length); k > 0; k--) if (tag.startsWith(s.slice(-k))) return k; return 0; }
 
+// Marcado de llamadas a herramientas que algunos modelos locales escriben como TEXTO cuando el servidor no las
+// convierte en tool_calls (Qwen3.5/3.6: <tool_call><function=x><parameter=y>…; Hermes: <tool_call>{"name":…}).
+// Nunca debe verse en el chat: se retira del texto visible y se guarda para leer la llamada al final.
+const TOOL_MARKUP = [
+  { open: '<tool_call>', close: '</tool_call>', keep: true },
+  { open: '<function=', close: '</function>', keep: true },
+  { open: '<tool_response>', close: '</tool_response>', keep: false }
+];
+class ToolMarkupFilter {
+  constructor() { this.buf = ''; this.cur = null; this.block = ''; this.blocks = []; }
+  push(text) {
+    let out = '';
+    this.buf += text;
+    while (this.buf) {
+      if (!this.cur) {
+        let at = -1, which = null;
+        for (const m of TOOL_MARKUP) { const i = this.buf.indexOf(m.open); if (i >= 0 && (at < 0 || i < at)) { at = i; which = m; } }
+        if (at < 0) {
+          let keep = 0;
+          for (const m of TOOL_MARKUP) keep = Math.max(keep, partialTag(this.buf, m.open));
+          out += this.buf.slice(0, this.buf.length - keep);
+          this.buf = this.buf.slice(this.buf.length - keep);
+          break;
+        }
+        out += this.buf.slice(0, at);
+        this.buf = this.buf.slice(at);
+        this.cur = which; this.block = '';
+      } else {
+        const i = this.buf.indexOf(this.cur.close);
+        if (i < 0) {
+          const keep = partialTag(this.buf, this.cur.close);
+          this.block += this.buf.slice(0, this.buf.length - keep);
+          this.buf = this.buf.slice(this.buf.length - keep);
+          break;
+        }
+        this.block += this.buf.slice(0, i + this.cur.close.length);
+        this.buf = this.buf.slice(i + this.cur.close.length);
+        if (this.cur.keep) this.blocks.push(this.block);
+        this.cur = null; this.block = '';
+      }
+    }
+    return out;
+  }
+  /** Texto pendiente al terminar. Un bloque sin cerrar (respuesta cortada) también se guarda como llamada. */
+  flush() {
+    if (this.cur) { if (this.cur.keep) this.blocks.push(this.block + this.buf); this.cur = null; this.block = ''; this.buf = ''; return ''; }
+    const b = this.buf; this.buf = ''; return b;
+  }
+}
+
+/** Convierte el valor de un <parameter> según el tipo que declara el esquema de la herramienta. */
+function coerceParam(raw, schema) {
+  const r = String(raw);
+  // Formato habitual: salto de línea tras la etiqueta (se conserva la sangría del contenido); en línea, se recortan espacios.
+  const v = (/^[ \t]*\r?\n/.test(r) ? r.replace(/^[ \t]*\r?\n/, '') : r.replace(/^[ \t]+/, '')).replace(/\s+$/, '');
+  const s = v.trim();
+  const t = schema?.type;
+  if (t === 'string' || (Array.isArray(t) && t.includes('string'))) return v;
+  if (!t) { if (/^[[{]/.test(s)) { try { return JSON.parse(s); } catch { } } return v; }
+  try { return JSON.parse(s); } catch { }
+  if (t === 'integer' || t === 'number') { const n = Number(s); return Number.isFinite(n) ? n : v; }
+  if (t === 'boolean') return /^(true|s[ií]|1|yes)$/i.test(s);
+  return v;
+}
+
+/**
+ * llama-server (parser XML de Qwen 3.5) a veces mete varios parámetros dentro del primero cuando el modelo olvida
+ * cerrar </parameter>: {"path":"C:\\x\n<parameter=pattern>\n*.php"}. Se separan aquí.
+ */
+export function repairArgs(args, tool) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const props = tool?.parameters?.properties || {};
+  const out = { ...args };
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v !== 'string' || !/<parameter=|<\/parameter>/.test(v)) continue;
+    const parts = v.split(/\s*<parameter=([^>\s]+)\s*>/);
+    out[k] = coerceParam(parts[0].replace(/<\/parameter>\s*$/g, ''), props[k]);
+    for (let i = 1; i < parts.length; i += 2) {
+      const name = parts[i].trim();
+      if (out[name] === undefined || name !== k) out[name] = coerceParam(String(parts[i + 1] || '').replace(/<\/parameter>[\s\S]*$/, ''), props[name]);
+    }
+  }
+  return out;
+}
+
+/** Lee las llamadas de los bloques de marcado (formato XML de Qwen o JSON de Hermes), tolerando cierres que falten. */
+export function parseMarkupCalls(blocks, tools = []) {
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const out = [];
+  for (const raw of blocks || []) {
+    const body = String(raw).replace(/<\/?tool_call>/g, '').trim();
+    if (body.includes('<function=')) {
+      const fre = /<function=([^>\s]+)\s*>([\s\S]*?)(?:<\/function>|$)/g;
+      let fm;
+      while ((fm = fre.exec(body))) {
+        const name = fm[1].trim();
+        const props = byName.get(name)?.parameters?.properties || {};
+        const args = {};
+        const pre = /<parameter=([^>\s]+)\s*>([\s\S]*?)(?=<\/parameter>|<parameter=|<\/function>|$)/g;
+        let pm;
+        while ((pm = pre.exec(fm[2]))) { const k = pm[1].trim(); args[k] = coerceParam(pm[2], props[k]); if (pm[0].length === 0) pre.lastIndex++; }
+        out.push({ name, arguments: args });
+      }
+    } else {
+      const i = body.indexOf('{');
+      const j = body.lastIndexOf('}');
+      if (i < 0 || j <= i) continue;
+      const obj = safeJSON(body.slice(i, j + 1));
+      const name = obj?.name || obj?.function?.name;
+      if (!name || typeof name !== 'string') continue;
+      let a = obj.arguments ?? obj.parameters ?? obj.function?.arguments ?? {};
+      if (typeof a === 'string') a = safeJSON(a);
+      out.push({ name, arguments: a && typeof a === 'object' ? a : {} });
+    }
+  }
+  return dedupeCalls(out);
+}
+
 function toolsToOpenAI(tools) {
   return tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
 }
@@ -229,16 +362,16 @@ async function httpError(res) {
   try { body = await res.text(); } catch { }
   let msg = body;
   try { const j = JSON.parse(body); msg = j.error?.message || j.message || j.error || body; } catch { }
-  const hints = { 401: 'Clave API invÃ¡lida o ausente.', 403: 'Acceso denegado por el proveedor.', 404: 'Modelo o endpoint no encontrado.', 429: 'LÃ­mite de uso alcanzado; espera o revisa tu plan.', 500: 'Error interno del proveedor.' };
+  const hints = { 401: 'Clave API inválida o ausente.', 403: 'Acceso denegado por el proveedor.', 404: 'Modelo o endpoint no encontrado.', 429: 'Límite de uso alcanzado; espera o revisa tu plan.', 500: 'Error interno del proveedor.' };
   return new Error(`${hints[res.status] || 'Error del proveedor'} (HTTP ${res.status}) ${typeof msg === 'string' ? msg.slice(0, 400) : JSON.stringify(msg).slice(0, 400)}`);
 }
 
-// Modelos (p. ej. fine-tunes "uncensored") que SÃ pueden llamar herramientas, pero cuyo servidor
+// Modelos (p. ej. fine-tunes "uncensored") que SÍ pueden llamar herramientas, pero cuyo servidor
 // rechaza (400) el historial estructurado de tool_calls/tool-results. Para ellos aplanamos ese
 // historial a texto plano y mantenemos las herramientas activas. Se aprende en caliente y se
 // recuerda por id de modelo para no repetir el error en cada mensaje.
 const FLAT_TOOL_HISTORY = new Set();
-// Modelos que rechazan imÃ¡genes (solo texto): se les quita el historial de imÃ¡genes automÃ¡ticamente.
+// Modelos que rechazan imágenes (solo texto): se les quita el historial de imágenes automáticamente.
 const TEXT_ONLY_MODELS = new Set();
 const hasToolHistory = (messages) => messages.some((m) => m.role === 'tool' || m.tool_calls?.length);
 
@@ -274,17 +407,17 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
   if (!res.ok && res.status === 400 && body.tools) {
     const txt = await res.clone().text().catch(() => '');
     if (/tool|function/i.test(txt)) {
-      // Nivel 1: si hay historial de herramientas y aÃºn no lo habÃ­amos aplanado, aplÃ¡nalo a texto
-      // pero MANTÃ‰N las herramientas. Muchos modelos (fine-tunes) saben llamar herramientas pero no
-      // digieren el historial estructurado de tool_calls; asÃ­ siguen pudiendo usarlas en adelante.
+      // Nivel 1: si hay historial de herramientas y aún no lo habíamos aplanado, aplánalo a texto
+      // pero MANTÉN las herramientas. Muchos modelos (fine-tunes) saben llamar herramientas pero no
+      // digieren el historial estructurado de tool_calls; así siguen pudiendo usarlas en adelante.
       if (!flatHist && hasToolHistory(messages)) {
         FLAT_TOOL_HISTORY.add(target.model);
         flatHist = true;
         body.messages = buildMsgs();
         res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
-        if (res.ok) yield { type: 'notice', text: 'AjustÃ© el formato del historial para este modelo; las herramientas siguen activas.' };
+        if (res.ok) yield { type: 'notice', text: 'Ajusté el formato del historial para este modelo; las herramientas siguen activas.' };
       }
-      // Nivel 2: si ni asÃ­, el modelo realmente no admite herramientas; responde sin ellas.
+      // Nivel 2: si ni así, el modelo realmente no admite herramientas; responde sin ellas.
       if (!res.ok) {
         delete body.tools;
         body.messages = buildMsgs(true);
@@ -293,8 +426,8 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
       }
     }
   }
-  // El modelo es solo texto pero el historial lleva imÃ¡genes (capturas pegadas o resultados de herramientas):
-  // quitar las imÃ¡genes y reintentar; se recuerda para los siguientes mensajes.
+  // El modelo es solo texto pero el historial lleva imágenes (capturas pegadas o resultados de herramientas):
+  // quitar las imágenes y reintentar; se recuerda para los siguientes mensajes.
   if (!res.ok && res.status === 400 && !noVision) {
     const txt = await res.clone().text().catch(() => '');
     if (/image|vision|multimodal|text[\s-]?only|accepts? (only )?text|solo texto/i.test(txt)) {
@@ -302,15 +435,24 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
       noVision = true;
       body.messages = buildMsgs();
       res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
-      if (res.ok) yield { type: 'notice', text: 'Este modelo es solo texto; quitÃ© las imÃ¡genes del historial y continuÃ© sin ellas.' };
+      if (res.ok) yield { type: 'notice', text: 'Este modelo es solo texto; quité las imágenes del historial y continué sin ellas.' };
     }
   }
   if (!res.ok) throw await httpError(res);
 
   const calls = new Map();
   const splitter = new ThinkSplitter();
+  const markup = new ToolMarkupFilter();
   const toolNames = new Set(tools.map((t) => t.name));
   let textBuf = '';
+  // Texto visible: primero se separa <think>, después se retira el marcado de llamadas escritas como texto.
+  const visible = function* (evs) {
+    for (const ev of evs) {
+      if (ev.type !== 'text') { yield ev; continue; }
+      const t = markup.push(ev.delta);
+      if (t) { textBuf += t; yield { type: 'text', delta: t }; }
+    }
+  };
   let finish = null, usage = null;
   for await (const line of sseLines(res, signal)) {
     if (!line.startsWith('data:')) continue;
@@ -325,7 +467,7 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
     const d = ch.delta || {};
     const r = d.reasoning_content ?? d.reasoning ?? d.thinking;
     if (r) yield { type: 'reasoning', delta: typeof r === 'string' ? r : (r.text || '') };
-    if (d.content) for (const ev of splitter.push(d.content)) { if (ev.type === 'text') textBuf += ev.delta; yield ev; }
+    if (d.content) yield* visible(splitter.push(d.content));
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
         const idx = tc.index ?? calls.size;
@@ -338,13 +480,18 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
     }
     if (ch.finish_reason) finish = ch.finish_reason;
   }
-  for (const ev of splitter.flush()) { if (ev.type === 'text') textBuf += ev.delta; yield ev; }
-  for (const c of calls.values()) if (c.name) yield { type: 'tool_call', id: c.id, name: c.name, arguments: safeJSON(c.args), raw: c.args };
-  // Respaldo: algunos modelos (fine-tunes, gateways "uncensored") no emiten tool_calls nativas y escriben
-  // la llamada como texto con el formato del historial: [Llamada a nombre({...})]. Si no hubo tool_calls
-  // nativas, las parseamos del texto y las ejecutamos; si no, el agente se queda en bucle sin feedback.
+  yield* visible(splitter.flush());
+  const rest = markup.flush();
+  if (rest) { textBuf += rest; yield { type: 'text', delta: rest }; }
+  for (const c of calls.values()) if (c.name) yield { type: 'tool_call', id: c.id, name: c.name, arguments: repairArgs(safeJSON(c.args), tools.find((t) => t.name === c.name)), raw: c.args };
+  // Respaldo: algunos modelos (fine-tunes, gateways "uncensored", Qwen sin parser) no emiten tool_calls nativas y
+  // escriben la llamada como texto. Si no hubo tool_calls nativas, se leen del marcado retirado o del texto.
+  // Sin herramientas en la petición (respuesta final) no se ejecuta nada: solo se informa de que lo intentó.
   if (!calls.size) {
-    for (const c of parseTextToolCalls(textBuf, toolNames)) yield { type: 'tool_call', id: uid('call_'), name: c.name, arguments: c.arguments, raw: JSON.stringify(c.arguments) };
+    const fromMarkup = parseMarkupCalls(markup.blocks, tools);
+    if (!tools.length) { for (const c of fromMarkup) yield { type: 'tool_attempt', name: c.name, arguments: c.arguments }; }
+    else if (fromMarkup.length) { for (const c of fromMarkup) yield { type: 'tool_call', id: uid('call_'), name: c.name, arguments: c.arguments, raw: JSON.stringify(c.arguments), fromText: true }; }
+    else for (const c of parseTextToolCalls(textBuf, toolNames)) yield { type: 'tool_call', id: uid('call_'), name: c.name, arguments: c.arguments, raw: JSON.stringify(c.arguments), fromText: true };
   }
   if (usage) yield { type: 'usage', ...usage };
   yield { type: 'done', stop: finish };
@@ -353,7 +500,7 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
 /**
  * Extrae llamadas a herramientas escritas como texto por modelos que no usan tool_calls nativas.
  * Formato reconocido (el mismo que Nexo pone en el historial): [Llamada a nombre({...json...})].
- * Solo acepta nombres de herramientas reales (toolNames) y descarta llamadas duplicadas idÃ©nticas.
+ * Solo acepta nombres de herramientas reales (toolNames) y descarta llamadas duplicadas idénticas.
  */
 function parseTextToolCalls(text, toolNames) {
   if (!text) return [];
@@ -484,7 +631,7 @@ async function* streamAnthropic(target, { messages, tools, signal, temperature, 
   yield { type: 'done', stop };
 }
 
-/** Llamada simple sin streaming (tÃ­tulos, resÃºmenes, etc.). */
+/** Llamada simple sin streaming (títulos, resúmenes, etc.). */
 export async function complete(target, messages, opts = {}) {
   let text = '';
   for await (const ev of streamChat(target, { messages, ...opts })) if (ev.type === 'text') text += ev.delta;

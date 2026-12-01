@@ -1,5 +1,5 @@
 // Nexo AI — proceso principal de Electron
-import { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, globalShortcut, nativeImage, protocol, net, session, nativeTheme, screen } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, globalShortcut, nativeImage, protocol, net, session, nativeTheme, screen, Notification } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,6 +34,10 @@ import * as binarios from './binarios.js';
 import { desbloqueo, RECETAS } from './desbloqueo.js';
 import { agente } from './agente.js';
 import * as scheduler from './scheduler.js';
+import * as bots from './bots.js';
+import * as routines from './routines.js';
+import * as messaging from './messaging.js';
+import * as teach from './teach.js';
 import { AGENTE_UI } from './agente-ui.js';
 import { planModel, planMulti, staticBudget, recommendContext } from '../shared/fit.js';
 import { uid, isWin, isMac, dirSize } from './util.js';
@@ -216,6 +220,32 @@ async function initCore() {
   engine.on('chat-meta', (p) => send('chat-meta', p));
   engine.on('run-end', (p) => { send('run-end', p); endComputerUse(); });
   engine.on('computer-use', () => startComputerUse());
+  // Bots (réplica de Grok Bot): cada bot tiene UNA conversación propia; al borrarlo se van su chat y sus rutinas.
+  bots.setHooks({
+    createChatFor: (b) => engine.ensureBotChat(b),
+    deleteFor: (b) => {
+      try { routines.deleteForBot(b.id); } catch (e) { console.error('rutinas del bot', e); }
+      if (b.chatId) { engine.stop(b.chatId); chats.deleteChat(b.chatId); }
+      send('bots-changed', { deleted: b.id });
+    }
+  });
+  teach.setup({ engine, send, getSettings, preload: path.join(__dirname, 'preload.cjs'), renderer: RENDERER, mainWindow: () => win });
+  // Rutinas: cada ejecución es un mensaje en la conversación propia del bot dueño (como en Grok Bot); el resultado
+  // (Correcta / Fallida + motivo) queda en el historial de la rutina.
+  routines.setRunner(async ({ routine, run, payload, trigger }) => {
+    const bot = bots.getBot(routine.botId);
+    if (!bot) throw new Error('El bot de esta rutina ya no existe.');
+    const chatId = engine.ensureBotChat(bot);
+    const label = { schedule: 'horario', webhook: 'webhook', message: 'mensaje', file: 'archivo nuevo', test: 'prueba', manual: 'manual' }[trigger] || trigger;
+    const text = `⏰ Rutina «${routine.name}» (${label})\n\nEs una ejecución automática: haz AHORA la instrucción tú mismo con tus herramientas, sin preguntar ni crear, probar o cambiar rutinas. Al terminar, escribe el resultado final para el usuario.\n\nInstrucción:\n${routine.instruction}${payload ? `\n\n[Datos del evento]\n${String(payload).slice(0, 20000)}` : ''}`;
+    const msg = await engine.enqueue(chatId, () => engine.send(chatId, { text, origin: { kind: 'routine', routineId: routine.id, runId: run.id, trigger } }));
+    const ok = msg?.status === 'done';
+    const summary = Engine.textOf(msg);
+    notifyRoutine(bot, routine, ok, summary, chatId);
+    return { status: ok ? 'succeeded' : 'failed', reason: ok ? '' : (msg?.error || (msg?.status === 'stopped' ? 'Detenida por el usuario.' : 'El bot no terminó la tarea.')), messageId: msg?.id, chatId, summary };
+  });
+  routines.onChange((ev) => send('routines-changed', ev));
+  try { routines.start({ port: Number(s.routinesPort) || 3821 }); } catch (e) { console.error('rutinas', e); }
   scanHardware().catch(() => { });
   mcp.connectAll().catch(() => { });
   autoDetectLocalServers().catch(() => { });
@@ -303,6 +333,32 @@ function fileToAttachment(p) {
     if (!buf.subarray(0, 4000).includes(0)) return { kind: 'text', name, text: buf.toString('utf8'), size: st.size, path: p };
   }
   return { kind: 'file', name, path: p, size: st.size };
+}
+
+// Bot tal como lo ve la interfaz: con su trabajo en una línea, cuántas rutinas tiene y si está respondiendo ahora.
+function botView(b) {
+  if (!b) return null;
+  const rts = routines.listRoutines({ botId: b.id });
+  return {
+    ...b, job: bots.jobOf(b), memoryCount: b.memory?.length || 0,
+    routinesCount: rts.length, routinesActive: rts.filter((r) => r.enabled).length,
+    running: !!(b.chatId && engine?.runs.has(b.chatId))
+  };
+}
+
+// Aviso de una rutina terminada: toast en la app y notificación del sistema si la ventana no está a la vista.
+function notifyRoutine(bot, routine, ok, summary, chatId) {
+  if (!bot || bot.notifications === false) return;
+  const title = `${bot.picture?.emoji || '🤖'} ${bot.name} · ${ok ? 'rutina terminada' : 'rutina fallida'}`;
+  const body = `«${routine.name}»${summary ? `: ${String(summary).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`;
+  send('toast', { type: ok ? 'success' : 'error', text: `${title}: ${body}` });
+  try {
+    if (Notification.isSupported() && (!win || !win.isVisible() || !win.isFocused())) {
+      const n = new Notification({ title, body, silent: false });
+      n.on('click', () => { if (win) { win.show(); win.focus(); } send('open-chat', { chatId }); });
+      n.show();
+    }
+  } catch { }
 }
 
 // ───────────────── API expuesta a la interfaz ─────────────────
@@ -448,7 +504,8 @@ const api = {
   'chats.list': () => chats.listChats(),
   // copia sin campos internos (_pending es un temporizador del motor y no se puede enviar por IPC si el chat está respondiendo)
   'chats.get': (id) => { const c = chats.getChat(id); return c ? JSON.parse(JSON.stringify(c, (k, v) => (k.startsWith('_') ? undefined : v))) : c; },
-  'chats.create': (d) => chats.createChat({ agentId: getSettings().defaultAgent, model: getSettings().defaultModel, ...d }),
+  // Si el modelo predeterminado ya no existe (p. ej. se borró el .gguf), el chat nuevo arranca con uno que sí exista.
+  'chats.create': async (d) => chats.createChat({ agentId: getSettings().defaultAgent, model: await engine.defaultModelRef(), ...d }),
   'chats.update': (id, patch) => chats.updateChat(id, patch),
   'chats.delete': (id) => { engine?.stop(id); chats.deleteChat(id); },
   'chats.search': (q) => chats.searchChats(q),
@@ -611,6 +668,120 @@ const api = {
   'ul.estado': () => desbloqueo.estado(),
   'ul.recetas': () => RECETAS,
   'ul.run': (cmd, opts) => desbloqueo.ejecutar(cmd, opts),
+
+
+  // Bots: compañeros de trabajo persistentes (réplica de Grok Bot): conversación propia, memoria, rutinas, grupos
+  'bots.list': () => bots.listBots().map(botView),
+  'bots.get': (id) => botView(bots.getBot(id)),
+  'bots.create': (d) => { const b = bots.createBot(d || {}); send('bots-changed', { id: b.id }); return botView(bots.getBot(b.id)); },
+  'bots.update': (id, p) => { const b = bots.updateBot(id, p || {}); if (b?.chatId && p?.name) { const c = chats.getChat(b.chatId); if (c) { c.title = b.name; chats.saveChat(c, true); send('chat-meta', { chatId: c.id, title: c.title }); } } if (b?.chatId && p?.model !== undefined) chats.updateChat(b.chatId, { model: p.model || null }); send('bots-changed', { id }); return botView(b); },
+  'bots.delete': (id) => bots.deleteBot(id),
+  // Duplicar copia perfil, skills y rutinas (en pausa), pero no el historial ni la memoria (como en Grok Bot).
+  'bots.duplicate': (id) => {
+    const b = bots.duplicateBot(id);
+    for (const r of routines.listRoutines({ botId: id })) { try { routines.createRoutine({ botId: b.id, name: r.name, instruction: r.instruction, trigger: r.trigger?.type === 'webhook' ? { type: 'webhook' } : r.trigger, enabled: false }); } catch (e) { console.warn('duplicar rutina:', e.message); } }
+    send('bots-changed', { id: b.id });
+    return botView(bots.getBot(b.id));
+  },
+  'bots.memory': (id) => bots.botMemory(id),
+  'bots.addMemory': (id, t) => { const m = bots.addBotMemory(id, t); send('bots-changed', { id }); return m; },
+  'bots.updateMemory': (id, mId, t) => { const m = bots.updateBotMemory(id, mId, t); send('bots-changed', { id }); return m; },
+  'bots.deleteMemory': (id, mId) => { const r = bots.deleteBotMemory(id, mId); send('bots-changed', { id }); return r; },
+  'bots.setStatus': (id, s) => bots.setBotStatus(id, s),
+  'bots.pictures': () => ({ colors: bots.PICTURE_COLORS, emojis: bots.PICTURE_EMOJIS }),
+  // Foto subida: se reduce a 256 px y se guarda como data URL dentro del bot.
+  'bots.pickPicture': async () => {
+    const r = await dialog.showOpenDialog(win, { title: 'Foto del bot', properties: ['openFile'], filters: [{ name: 'Imágenes', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    let img = nativeImage.createFromPath(r.filePaths[0]);
+    if (img.isEmpty()) throw new Error('No se pudo leer la imagen.');
+    const { width, height } = img.getSize();
+    const side = Math.min(width, height);
+    img = img.crop({ x: Math.floor((width - side) / 2), y: Math.floor((height - side) / 2), width: side, height: side }).resize({ width: 256, height: 256, quality: 'best' });
+    return 'data:image/jpeg;base64,' + img.toJPEG(86).toString('base64');
+  },
+  // Abre (o crea si se borró) la conversación propia del bot y devuelve su id.
+  'bots.chat': (id) => { const b = bots.getBot(id); if (!b) throw new Error('Bot no encontrado'); return engine.ensureBotChat(b); },
+  // "Reiniciar conversación": vacía los mensajes pero conserva la memoria, las rutinas y las skills.
+  'bots.resetChat': (id) => {
+    const b = bots.getBot(id);
+    if (!b) throw new Error('Bot no encontrado');
+    const chatId = engine.ensureBotChat(b);
+    engine.stop(chatId);
+    const c = chats.getChat(chatId);
+    c.messages = []; delete c.summary;
+    chats.saveChat(c, true);
+    bots.setBotStatus(id, 'idle');
+    send('chat-meta', { chatId, title: c.title, reset: true });
+    return chatId;
+  },
+  'bots.export': async (id, opts = {}) => {
+    const b = bots.getBot(id);
+    if (!b) throw new Error('Bot no encontrado');
+    const tpl = bots.exportTemplate(id, { includeMemory: !!opts.includeMemory, routines: routines.listRoutines({ botId: id }) });
+    const r = await dialog.showSaveDialog(win, { title: 'Exportar plantilla del bot', defaultPath: path.join(app.getPath('documents'), `${b.name.replace(/[\\/:*?"<>|]/g, '_')}.nexobot.json`), filters: [{ name: 'Plantilla de bot de Shadow Nexo', extensions: ['json'] }] });
+    if (r.canceled || !r.filePath) return null;
+    fs.writeFileSync(r.filePath, JSON.stringify(tpl, null, 2));
+    return r.filePath;
+  },
+  'bots.import': async () => {
+    const r = await dialog.showOpenDialog(win, { title: 'Importar plantilla de bot', properties: ['openFile'], filters: [{ name: 'Plantilla de bot de Shadow Nexo', extensions: ['json'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    let tpl;
+    try { tpl = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8')); } catch { throw new Error('El archivo no es un JSON válido.'); }
+    const { bot, routines: list } = bots.importTemplate(tpl);
+    let n = 0;
+    for (const x of list) { try { routines.createRoutine({ botId: bot.id, name: x.name, instruction: x.instruction, trigger: x.trigger, enabled: false }); n++; } catch (e) { console.warn('rutina importada:', e.message); } }
+    send('bots-changed', { id: bot.id });
+    return { bot: botView(bots.getBot(bot.id)), routines: n };
+  },
+  // Chat de grupo: 2–6 bots y el usuario en una conversación compartida.
+  'bots.group': async ({ botIds, title } = {}) => {
+    const ids = [...new Set(botIds || [])].filter((x) => bots.getBot(x));
+    if (ids.length < 2 || ids.length > 6) throw new Error('Un chat de grupo necesita entre 2 y 6 bots.');
+    const names = ids.map((x) => bots.getBot(x).name);
+    const c = chats.createChat({ title: String(title || '').trim() || `Grupo: ${names.join(', ')}`, agentId: 'assistant', model: await engine.defaultModelRef(), botIds: ids });
+    send('chat-meta', { chatId: c.id, title: c.title });
+    return { id: c.id, title: c.title, botIds: ids };
+  },
+  'bots.groups': () => chats.listChats().filter((c) => c.botIds?.length > 1),
+
+  // Rutinas de los bots: horario, webhook, mensaje o archivo nuevo; historial de ejecuciones (como en Grok Bot)
+  'routines.list': (q) => routines.listRoutines(q || {}),
+  'routines.get': (id) => routines.getRoutine(id),
+  'routines.create': (d) => routines.createRoutine(d || {}),
+  'routines.update': (id, p) => routines.updateRoutine(id, p || {}),
+  'routines.delete': (id) => routines.deleteRoutine(id),
+  'routines.setEnabled': (id, on) => routines.setEnabled(id, on),
+  'routines.test': (id) => ({ ...routines.testRoutine(id) }),
+  'routines.run': (id, o) => ({ ...routines.runRoutine(id, o || {}) }),
+  'routines.runs': (id) => routines.listRuns(id),
+  'routines.rotateKey': (id) => routines.rotateKey(id),
+  'routines.limits': () => routines.LIMITS,
+  'routines.startRecording': () => routines.startRecording(),
+  'routines.recordStep': (id, step) => routines.recordStep(id, step),
+  'routines.stopRecording': (id, opts) => routines.stopRecording(id, opts),
+  'routines.cancelRecording': (id) => routines.cancelRecording(id),
+
+  // «Enseñar una tarea»: grabar la pantalla mientras el usuario hace el flujo una vez y que el bot redacte la skill
+  'teach.start': (o) => teach.start(o || {}),
+  'teach.stop': () => teach.stop(),
+  'teach.cancel': () => teach.cancel(),
+  'teach.status': () => teach.status(),
+  'teach.draft': () => teach.draft(),
+  'teach.save': (d) => teach.save(d || {}),
+  'teach.test': (o) => teach.test(o || {}),
+
+  // Mensajería (Telegram / Discord / Webhook)
+  'messaging.list': () => messaging.listChannels(),
+  'messaging.get': (id) => messaging.getChannel(id),
+  'messaging.upsert': (d) => messaging.upsertChannel(d),
+  'messaging.delete': (id) => messaging.deleteChannel(id),
+  'messaging.status': () => messaging.channelStatus(),
+  'messaging.start': (id) => messaging.startChannel(id),
+  'messaging.stop': (id) => messaging.stopChannel(id),
+  'messaging.startAll': () => messaging.startAll(),
+  'messaging.stopAll': () => messaging.stopAll(),
 
   // Ventana
   'win.show': () => { win?.show(); win?.focus(); },
@@ -825,6 +996,35 @@ app.whenReady().then(async () => {
     });
     scheduler.startScheduler();
   } catch (e) { console.error('scheduler', e); }
+
+  try {
+    // Runner de Mensajería (Telegram, Discord, Webhook). Solo llegan aquí los usuarios autorizados del canal.
+    messaging.setRunner(async (req) => {
+      if (!engine) throw new Error('Shadow Nexo aún no está listo.');
+      const via = { telegram: 'Telegram', discord: 'Discord', webhook: 'Webhook' }[req.channelType] || req.channelType || 'mensajería';
+      const bot = req.botId ? bots.getBot(req.botId) : null;
+      let chatId;
+      if (bot) {
+        // Un bot conectado a un canal trabaja en SU conversación (la misma que en la app), como un compañero en Slack.
+        chatId = engine.ensureBotChat(bot);
+      } else {
+        const ag = agents.getAgent(req.agentId || getSettings().defaultAgent || 'assistant');
+        const existing = chats.listChats().find((c) => c.channelId === req.channelId && c.channelUser === req.from);
+        chatId = existing && chats.getChat(existing.id) ? existing.id
+          : chats.createChat({ title: `[${via}] ${req.from || 'Usuario'}`, agentId: ag?.id || 'assistant', model: req.model || ag?.model || await engine.defaultModelRef(), channelId: req.channelId, channelUser: req.from }).id;
+      }
+      send('toast', { type: 'info', text: `Mensaje de ${req.from} vía ${via}${bot ? ` para ${bot.name}` : ''}` });
+      const text = bot ? `💬 ${via} · ${req.from}:\n${req.text}` : req.text;
+      const reply = await engine.enqueue(chatId, () => engine.send(chatId, { text, origin: { kind: 'channel', channelId: req.channelId, channelType: req.channelType, from: req.from } }));
+      if (reply?.status === 'error') throw new Error(reply.error || 'Error del modelo');
+      return Engine.textOf(reply) || (reply?.status === 'stopped' ? 'Detenido.' : 'Recibido.');
+    });
+
+    messaging.startAll().catch((e) => console.error('messaging startAll:', e.message));
+  } catch (e) {
+    console.error('runners init error:', e);
+  }
+
   createWindow();
   try { createTray(); } catch (e) { console.error('tray', e); }
   registerHotkey();
@@ -856,6 +1056,8 @@ app.on('will-quit', async (e) => {
   app._nexoCleaned = true;
   try { flushAll(); chats.flushChats(); } catch { }
   shutdownInput();
+  messaging.stopAll();
+  try { routines.stop(); teach.cancel(); } catch { }
   await Promise.race([Promise.allSettled([llama.stopAll(), voice.stopWhisper(), mcp.disconnectAll(), closeBrowserEngine()]), new Promise((r) => setTimeout(r, 4000))]);
   app.quit();
 });

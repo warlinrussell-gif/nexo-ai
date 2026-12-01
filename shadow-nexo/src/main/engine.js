@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { streamChat } from './providers.js';
+import { streamChat, complete } from './providers.js';
 import { getProvider, listProviders } from './providers.js';
 import { listLocalModels } from './models.js';
 import { llama } from './llama.js';
@@ -15,10 +15,12 @@ import { skillsPrompt, getSkill } from './skills.js';
 import { connectorsPrompt } from './conectores.js';
 import { pluginHooks } from './plugins.js';
 import { run as runCmd } from './util.js';
-import { allTools, needsApproval, execCommand } from './tools.js';
+import { allTools, needsApproval, execCommand, makeToolSearch } from './tools.js';
 import { dir } from './paths.js';
 import { uid, truncate } from './util.js';
 import * as opencode from './opencode.js';
+import { botPromptSection, recordBotTask, getBot, findBot, setBotStatus, updateBot, jobOf } from './bots.js';
+import * as routines from './routines.js';
 import { planMulti, staticBudget } from '../shared/fit.js';
 
 const MAX_IMAGES_IN_HISTORY = 3;
@@ -28,7 +30,7 @@ const GROUP_HINTS = {
   files: /archivo|fichero|carpeta|directorio|codigo|código|proyecto|leer|lee |editar|edita|modifica|crear|escribe|buscar|busca|grep|glob|ruta|script|funcion|función|bug|error|compila|test|repo|git|\.js|\.py|\.ts|\.json|\.md|\.txt/,
   system: /comando|terminal|ejecuta|ejecutar|proceso|abre|abrir|instala|instalar|portapapeles|powershell|shell|servicio|driver|hardware|disco|cpu|gpu|ram|temperatura|red|wifi/,
   web: /web|internet|busca en|buscar en|noticias|precio|url|http|www|investiga|fuente/,
-  browser: /navega|navegador|pagina|página|web abierta|formulario|clic|haz click|url|sitio/,
+  browser: /navega|navegador|pagina|página|web abierta|formulario|clic|haz click|url|sitio|gmail|correo|e-?mail|bandeja de entrada|calendar|calendario|agenda|google drive|outlook|notion|slack|whatsapp|github|youtube/,
   memory: /recuerda|recordar|memoria|guarda esto|lo que te dije|antes|conversacion|conversación|chat anterior/,
   skills: /skill|habilidad|receta|paso a paso|flujo/,
   computer: /pantalla|captura|raton|ratón|teclado|escribe en|mueve el|screenshot/,
@@ -36,17 +38,37 @@ const GROUP_HINTS = {
   mcp: /mcp|conector|servidor|integraci/,
   app: /ajuste|configura|pestaña|pestana|sección|seccion|modelo|proveedor|api|tema|abre la|ve a /,
   agente: /obscura|craft|ingenieria inversa|ingeniería inversa|clon|replica|endpoint|autonom|scrap|sigilo/,
+  bots: /bot|bots|teammate|compañero|crea un bot|mis bots/,
+  routines: /rutina|rutinas|graba|grabar|demuestra|repite|automatiza|flujo grabado/,
+  messaging: /telegram|discord|canal|mensaje de texto|webhook|notifica por/,
   obscura: /navega|navegar|entra en|entrar en|pincha|haz clic|rellena|rellenar|formulario|login|inicia sesion|iniciar sesión|cookies|extrae de|saca de|sitio web|pagina web|página web|indetectable|sigilo/
 };
 
-/** Conjunto compacto de herramientas para un turno: `core` siempre + grupos que el mensaje sugiere. */
-function selectToolsForMessage(all, messages) {
-  const last = [...messages].reverse().find((m) => m.role === 'user');
-  const text = String(typeof last?.content === 'string' ? last.content : (last?.content || []).map((p) => p.text || '').join(' ')).toLowerCase();
-  const groups = new Set(['core']);
+/**
+ * Conjunto compacto de herramientas para un turno: `core` siempre + grupos que sugieren los últimos mensajes del
+ * usuario + los grupos de las herramientas usadas en los últimos pasos (así "sí, hazlo" o "sigue" no pierden las
+ * herramientas de la tarea). Lo demás se puede cargar con tool_search.
+ */
+function selectToolsForMessage(all, messages, extra = []) {
+  const users = messages.filter((m) => m.role === 'user').slice(-3);
+  const text = users.map((m) => (typeof m.content === 'string' ? m.content : (m.content || []).map((p) => p.text || '').join(' '))).join('\n').toLowerCase();
+  const groups = new Set(['core', ...extra]);
   for (const [g, re] of Object.entries(GROUP_HINTS)) if (re.test(text)) groups.add(g);
+  for (const m of messages.slice(-16)) for (const c of m.tool_calls || []) { const t = all.find((x) => x.name === c.name); if (t?.group) groups.add(t.group); }
   const picked = all.filter((t) => groups.has(t.group));
-  return picked.length ? picked : all;
+  return picked.length ? picked : all.slice();
+}
+
+/** Nombres de herramientas usadas en los últimos pasos del historial (para recargar las MCP que ya se estaban usando). */
+function recentToolNames(messages) {
+  return [...new Set(messages.slice(-16).flatMap((m) => (m.tool_calls || []).map((c) => c.name)))];
+}
+
+/** Aviso que se añade al resultado cuando el modelo repite la misma llamada (adaptado a la herramienta). */
+function loopHint(call, n) {
+  if (call.name === 'tool_search') return `\n\n[Aviso de Nexo: ya has buscado herramientas ${n} veces con la misma consulta. Lo que se cargó YA está en tu lista: llama directamente a la herramienta que necesitas con su nombre exacto. Si ninguna sirve, responde al usuario con lo que sabes.]`;
+  if (['grep', 'glob', 'search_files', 'list_directory'].includes(call.name) || /search_files|list_directory/.test(call.name)) return `\n\n[Aviso de Nexo: has hecho esta misma búsqueda ${n} veces y el resultado no cambia. No la repitas: prueba un patrón más sencillo, otra carpeta u otra herramienta, o responde con lo que ya tienes.]`;
+  return `\n\n[Aviso de Nexo: has hecho esta misma llamada (${call.name}) ${n} veces con los mismos argumentos y el resultado no cambia. No la repitas: usa la información que ya tienes, prueba otra vía o responde al usuario.]`;
 }
 const INSTRUCTION_FILES = ['AGENTS.md', 'NEXO.md', 'CLAUDE.md', path.join('.nexo', 'instructions.md')];
 const SUMMARY_PROMPT = `Eres el sistema de memoria de un asistente. Resume la conversación que te paso para que el asistente pueda continuar SIN perder nada importante. Incluye, con viñetas y de forma concreta:
@@ -149,9 +171,20 @@ export class Engine extends EventEmitter {
     return this.localCache.list;
   }
 
+  /** ¿Sigue existiendo el modelo de esta referencia? (un .gguf borrado o un proveedor quitado ya no vale) */
+  async refExists(ref) {
+    if (!ref) return false;
+    const [pid, ...rest] = String(ref).split(':');
+    const id = rest.join(':');
+    if (pid === 'local') return !!((await this.localModels()).find((m) => m.id === id) || (await this.localModels(true)).find((m) => m.id === id));
+    const p = getProvider(pid);
+    return !!(p && p.enabled);
+  }
+
   async defaultModelRef() {
     const s = this.getSettings();
-    if (s.defaultModel) return s.defaultModel;
+    // El predeterminado guardado puede apuntar a un modelo que se borró del disco: entonces se usa el primero disponible.
+    if (s.defaultModel && await this.refExists(s.defaultModel)) return s.defaultModel;
     const locals = await this.localModels();
     if (locals[0]) return `local:${locals[0].id}`;
     for (const p of listProviders()) {
@@ -172,21 +205,32 @@ export class Engine extends EventEmitter {
   }
 
   /** Resuelve una referencia de modelo a un destino de API (cargando el modelo local si hace falta). */
-  async resolveTarget(ref, onStatus) {
+  async resolveTarget(ref, onStatus, onNotice) {
     if (!ref) ref = await this.defaultModelRef();
     if (!ref) throw new Error('No hay ningún modelo disponible. Descarga uno en "Modelos" o añade una clave API en Ajustes → Proveedores.');
     const [pid, ...rest] = ref.split(':');
     const id = rest.join(':');
     if (pid === 'local') {
       const model = (await this.localModels()).find((m) => m.id === id) || (await this.localModels(true)).find((m) => m.id === id);
-      if (!model) throw new Error('El modelo local ya no existe: ' + id);
+      if (!model) {
+        // Modelo borrado del disco (o carpeta desconectada): seguir con el predeterminado en vez de fallar el chat entero.
+        const fb = await this.defaultModelRef();
+        if (fb && fb !== ref) {
+          onNotice?.(`El modelo «${id.split(/[\\/]/).pop().replace(/\.gguf$/i, '')}» ya no está en el disco; uso «${await this.modelLabel(fb)}». Elige otro modelo en el selector si prefieres.`);
+          return this.resolveTarget(fb, onStatus);
+        }
+        throw new Error('El modelo local ya no existe: ' + id);
+      }
       onStatus?.('loading');
       const inst = await llama.ensureLoaded(model);
-      return { ref, localId: model.id, label: model.name, ctx: inst.ctx, target: { kind: 'openai', type: 'local', baseUrl: `http://127.0.0.1:${inst.port}/v1`, apiKey: '', model: model.name, vision: !!inst.mmproj } };
+      return { ref, localId: model.id, label: model.name, ctx: inst.ctx, params: Number(model.meta?.params) || 0, target: { kind: 'openai', type: 'local', baseUrl: `http://127.0.0.1:${inst.port}/v1`, apiKey: '', model: model.name, vision: !!inst.mmproj } };
     }
     const p = getProvider(pid);
-    if (!p) throw new Error(`Proveedor "${pid}" no configurado`);
-    if (!p.enabled) throw new Error(`El proveedor ${p.name} está desactivado`);
+    if (!p || !p.enabled) {
+      const fb = await this.defaultModelRef();
+      if (fb && fb !== ref && onNotice) { onNotice(`${p ? `El proveedor ${p.name} está desactivado` : `El proveedor "${pid}" ya no está configurado`}; uso «${await this.modelLabel(fb)}».`); return this.resolveTarget(fb, onStatus); }
+      throw new Error(p ? `El proveedor ${p.name} está desactivado` : `Proveedor "${pid}" no configurado`);
+    }
     // Ventana de contexto REAL: override del proveedor → ventana descubierta del modelo → 128000 por defecto.
     // Si se deja el falso 128000 cuando el servidor acepta mucho menos, el servidor corta a mitad de
     // respuesta y Nexo compacta a la fuerza (sensación de "me corta el chat siempre").
@@ -200,14 +244,14 @@ export class Engine extends EventEmitter {
     return chat?.workspace || s.workspace || dir('workspace');
   }
 
-  systemPrompt(agent, { toolsOn, stage, chat, brief } = {}) {
+  systemPrompt(agent, { toolsOn, stage, chat, brief, compact, botId } = {}) {
     const s = this.getSettings();
     const now = new Date();
     const ws = this.workspaceFor(chat);
     let sp = agent.systemPrompt || '';
     sp += `\n\n## Entorno\n- Sistema: ${os.type()} ${os.release()} · Usuario: ${os.userInfo().username} · Carpeta personal: ${os.homedir()}\n- Directorio de trabajo${chat?.workspace ? ' de este chat (proyecto)' : ' por defecto'}: ${ws}\n- Idioma: responde en el idioma del usuario (por defecto, español).`;
-    if (toolsOn) sp += `\n\n## Uso de herramientas\n- Tienes herramientas REALES que actúan sobre el ordenador del usuario. Úsalas directamente en lugar de explicar cómo hacerlo, salvo que te pidan solo explicación.\n- Encadena varias herramientas si hace falta; si una falla, lee el error y prueba otra vía.\n- Para tareas de 3 o más pasos, muestra un plan con update_plan al empezar y actualízalo al terminar cada paso (exactamente un paso in_progress a la vez; márcalo done en cuanto acabe, no al final de todo).\n- Antes de editar un archivo, léelo (read_file) y copia el texto exacto en edit_file; para varios cambios en el mismo archivo usa multi_edit. Tras cambiar código, verifica (compilar, tests o ejecutar) y corrige hasta que funcione.\n- Para encontrar código usa grep (contenido, regex) y glob (nombres de archivo) en lugar de comandos de terminal; son rápidos e ignoran node_modules/.git. Haz varias búsquedas independientes en la misma respuesta cuando puedas.\n- Cambios mínimos y precisos: no reescribas archivos enteros para cambiar unas líneas, y sigue el estilo del código existente.\n- Si hay herramientas MCP sin cargar, aparecen en tool_search: cárgalas con query="select:nombre" antes de usarlas.\n- Para explorar a fondo un proyecto grande o investigar algo aparte, delega en el agente explorer con delegate_task (si está disponible) para no llenar tu contexto. Los procesos largos (servidores) van con background=true y su salida se lee con process_output.\n- NUNCA preguntes al usuario algo que puedes averiguar tú con tus herramientas (qué archivos hay, dónde está una función, qué lenguaje usa el proyecto): búscalo con grep/glob/list_directory y actúa. Empieza a trabajar en tu primera respuesta.
-- Solo si hay una decisión que de verdad le corresponde al usuario, usa ask_user en vez de adivinar.\n- No inventes resultados: básate en lo que devuelven las herramientas.`;
+    if (toolsOn) sp += `\n\n## Uso de herramientas\n- Si el usuario solo saluda, da las gracias o charla, contesta con texto breve y natural SIN herramientas ni ask_user, y no empieces tareas que no te ha pedido (no abras su correo, su agenda ni sus archivos por iniciativa propia).\n- Si pregunta por la propia conversación («¿de qué me hablas?», «¿qué quieres decir?», «no te entiendo»), contesta en una o dos frases según los mensajes anteriores de ESTA conversación, sin herramientas y sin sacar temas de su memoria.\n- Tienes herramientas REALES que actúan sobre el ordenador del usuario. Cuando te pida algo, úsalas directamente en lugar de explicar cómo hacerlo, salvo que te pidan solo explicación.\n- Encadena varias herramientas si hace falta; si una falla, lee el error y prueba otra vía.\n- Para tareas de 3 o más pasos, muestra un plan con update_plan al empezar y actualízalo al terminar cada paso (exactamente un paso in_progress a la vez; márcalo done en cuanto acabe, no al final de todo).\n- Antes de editar un archivo, léelo (read_file) y copia el texto exacto en edit_file; para varios cambios en el mismo archivo usa multi_edit. Tras cambiar código, verifica (compilar, tests o ejecutar) y corrige hasta que funcione.\n- Para encontrar código usa grep (contenido, regex) y glob (nombres de archivo) en lugar de comandos de terminal; son rápidos e ignoran node_modules/.git. Haz varias búsquedas independientes en la misma respuesta cuando puedas.\n- Cambios mínimos y precisos: no reescribas archivos enteros para cambiar unas líneas, y sigue el estilo del código existente.\n- Si hay herramientas MCP sin cargar, aparecen en tool_search: cárgalas con query="select:nombre" antes de usarlas.\n- Para explorar a fondo un proyecto grande o investigar algo aparte, delega en el agente explorer con delegate_task (si está disponible) para no llenar tu contexto. Los procesos largos (servidores) van con background=true y su salida se lee con process_output.\n- NUNCA preguntes al usuario algo que puedes averiguar tú con tus herramientas (qué archivos hay, dónde está una función, qué lenguaje usa el proyecto): búscalo con grep/glob/list_directory y actúa. Cuando te pida una tarea, empieza a trabajar en tu primera respuesta.
+- Solo si hay una decisión que de verdad le corresponde al usuario, usa ask_user en vez de adivinar. Si cierra la pregunta sin responder, no sigas por tu cuenta: espera su mensaje.\n- No inventes resultados: básate en lo que devuelven las herramientas.${compact ? '\n- Para ahorrar contexto ahora solo ves parte de tus herramientas. Si necesitas otra (por ejemplo browser, read_file, run_command o web_search), cárgala con tool_search usando query="select:nombre" y llámala en el paso siguiente; no repitas la búsqueda.' : ''}`;
     const instr = projectInstructions(ws);
     if (instr.length) sp += `\n\n## Instrucciones del proyecto\nEl usuario ha dejado estas instrucciones en archivos del proyecto. Síguelas siempre:\n${instr.map((f) => `\n### ${f.path}\n${f.text}`).join('\n')}`;
     sp += `\n- Formatea con Markdown cuando ayude (títulos, listas, tablas, bloques de código con lenguaje).`;
@@ -215,6 +259,8 @@ export class Engine extends EventEmitter {
     if (globalThis.__nexoVoiceOn && !agent.voice) sp += `\n\n## Modo voz\nEl usuario te habla por voz y tu respuesta se lee en voz alta: contesta en 1 a 3 frases naturales, sin markdown, listas, tablas ni emojis, salvo que pida detalle.`;
     sp += memoryPrompt();
     if (toolsOn) sp += connectorsPrompt(s, agent);
+    const bid = botId || chat?.botId;
+    if (bid) sp += botPromptSection(bid, { group: chat?.botIds?.length > 1 ? chat.botIds.map(getBot).filter(Boolean) : null });
     // Control "Humor" del panel de voz (0 = serio, 1 = sarcástico). En el punto medio no se añade nada.
     const hu = Number(s.voice?.humor);
     if (Number.isFinite(hu) && (hu < 0.45 || hu >= 0.7)) sp += `\n\n## Tono\n${hu < 0.2 ? 'Responde de forma seria y directa, sin bromas.' : hu < 0.45 ? 'Responde con tono sobrio; evita las bromas salvo que el usuario las inicie.' : hu < 0.9 ? 'Puedes ser ingenioso y hacer alguna broma ligera, sin perder precisión ni alargar la respuesta.' : 'Usa un humor seco y sarcástico al estilo de un mayordomo ingenioso, sin faltar al respeto ni perder precisión.'}`;
@@ -223,13 +269,13 @@ export class Engine extends EventEmitter {
     if (toolsOn && s.autoVerify !== false) sp += `\n\n## Verificación automática\nDespués de modificar código o archivos de un proyecto, comprueba que funciona: ejecuta los tests, el linter o la compilación del proyecto (por ejemplo npm test, npm run build, pytest, cargo check; búscalos en package.json/README) y corrige los errores hasta que pasen antes de dar la tarea por terminada.`;
     // Lo que cambia (fecha) va al FINAL: el prefijo del prompt queda idéntico entre mensajes y se aprovecha la caché de prompt de DeepSeek/Anthropic (hasta -75 % de coste).
     sp += `\n\n## Fecha\nHoy es ${now.toLocaleDateString('es-ES', { dateStyle: 'full' })} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`;
-    if (brief && toolsOn) sp += `\n\n## Estilo de respuesta\n- Sé breve: como mucho dos frases de texto antes de actuar. No describas pasos ni planes en prosa; actúa.\n- Para usar una herramienta, haz la llamada directamente. Nunca escribas el JSON de la llamada en el mensaje.\n- Espera el resultado de la herramienta antes de seguir; no inventes resultados.`;
+    if (brief && toolsOn) sp += `\n\n## Estilo de respuesta\n- Sé breve: como mucho dos frases de texto antes de actuar. No describas pasos ni planes en prosa; actúa.\n- Para usar una herramienta, haz la llamada directamente. Nunca escribas el JSON de la llamada ni etiquetas como <tool_call> o <function=…> en el mensaje.\n- Espera el resultado de la herramienta antes de seguir; no inventes resultados.`;
     if (stage) sp +=`\n\n## Flujo de trabajo por etapas\nEstás en la etapa ${stage.index + 1} de ${stage.total}: **${stage.label}**.\nTu cometido en esta etapa: ${stage.instruction || 'continuar el trabajo'}\nEntrega el resultado de tu etapa de forma completa para que la siguiente etapa pueda usarlo.`;
     return sp;
   }
 
   /** Convierte el historial guardado en mensajes para el modelo. */
-  historyToMessages(chat, { variant = 0, uptoIndex } = {}) {
+  historyToMessages(chat, { variant = 0, uptoIndex, asBotId = null } = {}) {
     const msgs = [];
     const end = uptoIndex !== undefined ? uptoIndex : chat.messages.length;
     // Si la conversación ya se compactó, se empieza en el resumen en vez de en los mensajes antiguos
@@ -256,8 +302,14 @@ ${m.skillArgs || 'Aplica la skill a lo que estábamos haciendo.'}`; }
         msgs.push(parts.length ? { role: 'user', content: [{ type: 'text', text }, ...parts] } : { role: 'user', content: text });
       } else if (m.role === 'assistant') {
         const blocks = m.variants ? (m.variants[variant] || m.variants[0])?.blocks || [] : m.blocks || [];
+        // Chat de grupo: lo que dijeron OTROS bots le llega a este bot como "[Nombre]: …" (sin sus herramientas).
+        const fromOther = asBotId && m.botId !== asBotId;
+        if (fromOther) {
+          const said = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+          if (said) msgs.push({ role: 'user', content: `[${m.agentName || 'Nexo'}]: ${said}` });
+        }
         const steps = new Map();
-        for (const b of blocks) {
+        for (const b of fromOther ? [] : blocks) {
           if (!['text', 'tool'].includes(b.type) && b.type !== 'thinking_block') continue;
           const k = b.step || 0;
           if (!steps.has(k)) steps.set(k, []);
@@ -307,23 +359,30 @@ ${m.skillArgs || 'Aplica la skill a lo que estábamos haciendo.'}`; }
     let total = messages.reduce((a, m) => a + est(m), 0);
     if (total <= budget) return messages;
     const out = [...messages];
-    // primero recortar resultados de herramientas antiguos
-    for (let i = 1; i < out.length - 4 && total > budget; i++) {
-      const m = out[i];
-      if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1500) {
-        const before = est(m);
-        out[i] = { ...m, content: truncate(m.content, 1200), images: undefined };
-        total -= before - est(out[i]);
+    const shrink = (from, to, max) => {
+      for (let i = from; i < to && total > budget; i++) {
+        const m = out[i];
+        if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > max + 300) {
+          const before = est(m);
+          out[i] = { ...m, content: truncate(m.content, max), images: undefined };
+          total -= before - est(out[i]);
+        }
       }
-    }
-    // después eliminar turnos antiguos completos (manteniendo el sistema)
+    };
+    // 1) recortar resultados de herramientas antiguos; 2) si no basta, también los recientes, cada vez más cortos
+    // (antes se pasaba directamente a borrar mensajes y, con varios fetch_url grandes, se borraba la PETICIÓN del
+    // usuario: el modelo perdía la tarea y la plantilla de Qwen fallaba con «No user query found in messages»).
+    shrink(1, out.length - 4, 1200);
+    for (const max of [4000, 2000, 1000, 500]) if (total > budget) shrink(1, out.length, max);
+    // 3) eliminar turnos antiguos completos, sin tocar la petición en curso (_req) ni el trabajo que vino después
     while (total > budget && out.length > 3) {
-      const idx = 1;
-      const removed = out.splice(idx, 1)[0];
+      const r = out.findIndex((m) => m._req);
+      if (r === 1) break;
+      const removed = out.splice(1, 1)[0];
       total -= est(removed);
-      while (out[idx] && out[idx].role === 'tool') total -= est(out.splice(idx, 1)[0]);
+      while (out[1] && out[1].role === 'tool') total -= est(out.splice(1, 1)[0]);
     }
-    if (out[1]?.role === 'assistant') out.splice(1, 0, { role: 'user', content: '(se omitieron mensajes antiguos por límite de contexto)' });
+    if (out[1] && out[1].role !== 'user') out.splice(1, 0, { role: 'user', content: '(se omitieron mensajes antiguos por límite de contexto)' });
     return out;
   }
 
@@ -361,6 +420,7 @@ ${m.skillArgs || 'Aplica la skill a lo que estábamos haciendo.'}`; }
     let shortened = 0;
     for (const i of turnTools) {
       const m = convo[i];
+      if (m.name === 'use_skill' || (typeof m.content === 'string' && /^(# Skill:|«[^»]*» es una SKILL)/.test(m.content))) continue; // la skill es la guía de la tarea: recortarla hacía que el modelo inventara comandos
       if (typeof m.content === 'string' && m.content.length > 900) { convo[i] = { ...m, content: `${truncate(m.content, 800)}\n[resultado antiguo acortado para ahorrar contexto]`, images: undefined }; shortened++; }
     }
     if (shortened && !force && convo.reduce((a, m) => a + estTokens(m), 0) <= budget * 0.85) return true;
@@ -569,38 +629,75 @@ ${m.skillArgs || 'Aplica la skill a lo que estábamos haciendo.'}`; }
   /**
    * Bucle agente: modelo → herramientas → modelo... escribiendo en `sink.blocks`.
    */
-  async agentLoop({ chatId, agent, ref, messages, sink, signal, depth = 0, stage, chat }) {
+  async agentLoop({ chatId, agent, ref, messages, sink, signal, depth = 0, stage, chat, bot = null }) {
     const s = this.getSettings();
-    const groups = chat?.toolsOverride || agent.tools || [];
+    // Bot que habla en este turno (su conversación propia o su turno en un chat de grupo)
+    const botId = bot?.id || (depth === 0 ? chat?.botId : null) || null;
+    let groups = chat?.toolsOverride || agent.tools || [];
+    if (botId && groups.length) groups = [...new Set([...groups, 'bots', 'routines'])]; // memoria, rutinas y mensajes entre bots
+    const waiting = async (fn) => { if (botId) setBotStatus(botId, 'waiting', 'Esperando tu respuesta'); try { return await fn(); } finally { if (botId) setBotStatus(botId, 'working'); } };
     const toolCtx = {
       settings: this.getSettings, workspace: this.workspaceFor(chat), hardware: this.getHardware, webKeys: this.webKeys,
-      askUser: this.askUser ? (q, sig) => this.askUser({ chatId, ...q }, sig) : null,
+      askUser: this.askUser ? (q, sig) => waiting(() => this.askUser({ chatId, ...q }, sig)) : null,
+      currentBotId: botId,
+      messageBot: depth === 0 ? (a) => this.messageBot({ fromBotId: botId, fromChatId: chatId, to: a.bot, message: a.message }) : null,
       agents: () => listAgents().filter((a) => a.id !== agent.id),
       delegate: depth < 2 && groups.includes('agents') ? (args, c) => this.delegate(args, { chatId, parentRef: ref, sink: c.sink, signal, depth, chat }) : null,
       app: this.appCall ? { call: this.appCall, navigate: this.navigate, state: this.uiState } : null,
       resolveModel: async (ref) => (await this.resolveTarget(ref || chat?.model || s.defaultModel)).target
     };
     let tools = s.toolsEnabled === false ? [] : allTools(toolCtx, groups, agent.mcpServers);
+    // Turno de un bot en un chat de grupo: sin preguntas al usuario ni gestión de bots/rutinas (como en Grok Bot,
+    // en los grupos no hay aprobaciones ni borradores; los demás bots ya están en la conversación).
+    if (bot && chat?.botIds?.length > 1) tools = tools.filter((t) => !['ask_user', 'message_bot', 'bot_list', 'bot_memory', 'bot_create', 'bot_forget', 'routine_create', 'routine_update', 'routine_delete', 'routine_test', 'routine_list', 'update_plan'].includes(t.name));
     // agentes de solo lectura (explorer): ninguna herramienta que escriba o ejecute
     if (agent.readOnly) tools = tools.filter((t) => t.risk === 'read' && !['memory_save', 'memory_forget', 'memory_write', 'skill_create', 'clipboard_write', 'notify'].includes(t.name));
-    // Modelos locales con contexto pequeño: el esquema de TODAS las herramientas (~4.8k tokens) se come el hueco para responder.
-    // Se envían solo los grupos que el último mensaje del usuario sugiere; si el modelo pide una que no estaba, se reintenta con todas.
+    // Modelos locales con contexto pequeño (o modelos pequeños, ≤15B): el esquema de TODAS las herramientas se come el
+    // hueco para responder y confunde al modelo. Se envían solo los grupos que sugiere la conversación; el resto se
+    // puede cargar con tool_search, y si el modelo llama directamente a una que no estaba, se carga sola.
     const fullTools = tools;
     let needFull = false;
     let toolNudges = 0;
-    const resolved = await this.resolveTarget(ref, (st) => { sink.status('loading-model'); });
+    let emptyNudges = 0;
+    let textOnly = false; // tras cerrar el usuario una pregunta (ask_user): el siguiente paso solo responde con texto
+    const resolved = await this.resolveTarget(ref, () => { sink.status('loading-model'); }, (t) => sink.notice(t));
     sink.setModel(resolved);
-    const compact = !!resolved.localId && (resolved.ctx || 0) <= 32768 && fullTools.length > 12;
-    if (compact) tools = selectToolsForMessage(fullTools, messages);
-    const sys = { role: 'system', content: this.systemPrompt(agent, { toolsOn: tools.length > 0, stage, chat, brief: !!resolved.localId }) };
+    const smallModel = resolved.params > 0 && resolved.params <= 15e9;
+    const compact = !!resolved.localId && fullTools.length > 12 && ((resolved.ctx || 0) <= 32768 || smallModel);
+    if (compact) {
+      // Un bot cuyas instrucciones nombran herramientas concretas (p. ej. «Clips» usa run_command) las tiene siempre a mano:
+      // si no, en modo compacto solo veía las de memoria del bot y se quedaba en bucle con ellas.
+      const extra = botId ? ['bots'] : [];
+      const instr = botId ? String(getBot(botId)?.instructions || '') : '';
+      if (instr) for (const t of fullTools) if (t.group && new RegExp(`\\b${t.name}\\b`).test(instr)) extra.push(t.group);
+      tools = selectToolsForMessage(fullTools, messages, [...new Set(extra)]);
+    }
+    const measureTools = () => JSON.stringify(tools.map((t) => [t.name, t.description, t.parameters])).length;
+    let toolsSize = 0;
+    const addActive = (list) => { let n = 0; for (const t of list) if (t && !tools.includes(t)) { tools.push(t); n++; } if (n) toolsSize = measureTools(); };
+    // tool_search unificado: carga MCP diferidas y, en modo compacto, también las herramientas propias que no se enviaron.
+    // (Antes lo cargado iba a parar a una lista que el modelo no veía: buscaba la herramienta una y otra vez hasta el corte por bucle.)
+    const mcpSearch = fullTools.find((t) => t.name === 'tool_search');
+    const deferred = mcpSearch?._deferred || [];
+    const hidden = () => fullTools.filter((t) => t.name !== 'tool_search' && !tools.includes(t));
+    if (tools.length && (mcpSearch || (compact && hidden().length))) {
+      const ts = makeToolSearch({ deferred, list: fullTools, hidden, isActive: (t) => tools.includes(t), onLoaded: addActive, activeTools: () => tools });
+      for (const arr of tools === fullTools ? [tools] : [fullTools, tools]) { const i = arr.indexOf(mcpSearch); if (i >= 0) arr[i] = ts; else arr.push(ts); }
+      // Herramientas MCP que se estaban usando en los últimos pasos: se recargan para poder seguir la tarea.
+      const recentMcp = recentToolNames(messages).filter((n) => n.startsWith('mcp__') && deferred.some((t) => t.name === n));
+      if (recentMcp.length) await ts.run({ query: 'select:' + recentMcp.join(',') }).catch(() => { });
+    }
+    toolsSize = measureTools();
+    // Llamada directa a una herramienta que existe pero no estaba en la lista activa: se carga y se ejecuta.
+    const findTool = (name) => fullTools.find((t) => t.name === name) || deferred.find((t) => t.name === name) || null;
+    const onAutoLoad = (t) => { if (!fullTools.includes(t)) fullTools.push(t); addActive([t]); };
+    const sys = { role: 'system', content: this.systemPrompt(agent, { toolsOn: tools.length > 0, stage, chat, brief: !!resolved.localId, compact: compact && tools.some((t) => t.name === 'tool_search'), botId }) };
     let convo = [sys, ...messages];
     const reqAt = convo.findLastIndex((m) => m.role === 'user');
     if (reqAt > 0) convo[reqAt] = { ...convo[reqAt], _req: true };
     const mode = chat?.permissionMode || s.permissions?.mode || 'smart';
     const allowAlways = chat?.allowAlways || {};
     const maxSteps = agent.maxSteps || 30;
-    const measureTools = () => JSON.stringify(tools.map((t) => [t.name, t.description, t.parameters])).length;
-    let toolsSize = measureTools();
     let finalText = '';
     let step = sink.nextStep();
     const repeats = new Map();
@@ -626,7 +723,7 @@ ${t}` });
         const t0 = Date.now();
         let firstToken = 0;
         const stream = () => streamChat(resolved.target, {
-          messages: trimmed, tools, signal,
+          messages: trimmed, tools: textOnly ? [] : tools, signal,
           // tope por paso en modelos locales: si el modelo se descontrola (texto o llamada mal formada) no puede llenar todo el contexto
           maxTokens: resolved.localId ? Math.max(1024, Math.min(8192, Math.floor((resolved.ctx || 8192) / 2))) : undefined,
           temperature: chat?.temperature ?? agent.temperature,
@@ -641,7 +738,7 @@ ${t}` });
               else if (ev.type === 'tool_call') calls.push(ev);
               else if (ev.type === 'thinking_block') { thinkingBlocks.push(ev.block); sink.raw({ type: 'thinking_block', block: ev.block, step }); }
               else if (ev.type === 'usage') {
-                sink.usage(ev, { ms: Date.now() - t0, firstToken: firstToken ? firstToken - t0 : 0 });
+                sink.usage(ev, { ms: Date.now() - t0, firstToken: firstToken ? firstToken - t0 : 0, ctx: resolved.ctx || 0 });
                 // El prompt (herramientas + sistema + historial) casi llena la ventana: no queda hueco para responder y la respuesta se corta.
                 if (!ctxWarned && resolved.ctx && ev.input > resolved.ctx * 0.85) {
                   ctxWarned = true;
@@ -672,14 +769,17 @@ ${t}` });
             throw e;
           }
         }
+        // Paso de solo texto (el usuario cerró una pregunta) y el modelo no escribió nada legible: respuesta breve por defecto.
+        if (textOnly && !text.trim() && !signal.aborted) { const t = 'De acuerdo, lo dejo aquí. Dime qué necesitas y me pongo con ello.'; text = t; sink.text(t, step); }
+        if (textOnly) calls.length = 0;
         finalText = text || finalText;
-        if (!calls.length && !signal.aborted && depth === 0 && this.runs.get(chatId)?.steer.length) { convo.push({ role: 'assistant', content: text }); continue; }
+        if (!calls.length && !signal.aborted && depth === 0 && this.runs.get(chatId)?.steer.length) { convo.push({ role: 'assistant', content: text }); textOnly = false; continue; }
         // Si dejó un plan (update_plan) con pasos sin terminar y se detuvo sin usar herramientas, no demos la tarea
         // por acabada en silencio: que la retome ahora mismo, marque el plan como hecho, o diga claramente que está bloqueado.
         if (!calls.length && !signal.aborted && depth === 0) {
           const planBlock = sink.blocks.find((b) => b.type === 'plan');
           const pending = planBlock?.items?.some((it) => it.status !== 'done');
-          if (pending && planNudges < 2) {
+          if (pending && planNudges < 2 && !textOnly) {
             planNudges++;
             convo.push({ role: 'assistant', content: text });
             convo.push({ role: 'user', content: '[Nexo] Tu plan (update_plan) todavía tiene pasos sin marcar como done. Si vas a seguir, hazlo ya usando las herramientas en esta misma respuesta (no digas que lo harás, hazlo). Si ya terminaste de verdad, llama a update_plan marcando todo como done. Si estás bloqueado o necesitas algo del usuario, dilo con claridad.' });
@@ -705,38 +805,49 @@ ${t}` });
           if (tried.length) sink.notice(`El modelo intentó usar ${tried.join(', ')} escribiendo la llamada como texto, pero no se pudo leer y NO se ejecutó. Repite la petición o usa un modelo con llamadas a herramientas nativas.`);
           else if (hidden.length) sink.notice(`El modelo intentó usar ${hidden.join(', ')} y no se ejecutó. Repite la petición.`);
         }
+        // Solo razonó y no escribió nada para el usuario (pasa con modelos pequeños, sobre todo en chats de grupo):
+        // se le pide una vez que escriba ya la respuesta, sin herramientas.
+        if (!calls.length && !signal.aborted && !text.trim() && (emptyNudges++) < 1) {
+          convo.push({ role: 'user', content: '[Nexo] No has escrito nada para el usuario. Escribe AHORA tu respuesta, breve y en primera persona, sin herramientas.' });
+          textOnly = true;
+          sink.status('thinking');
+          continue;
+        }
         if (!calls.length || signal.aborted) { finished = true; break; }
         convo.push({ role: 'assistant', content: text, tool_calls: calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })), thinking_blocks: thinkingBlocks, reasoning_content: reasoning || undefined });
         sink.status('tools');
         const budgetTok = Math.max(2048, (resolved.ctx || 8192) * 0.8 - toolsSize / CHARS_PER_TOKEN - 1024);
-        const results = await this.runToolCalls({ calls, tools, sink, step, signal, mode, allowAlways, chatId, chat, resultCap: Math.max(3000, Math.floor(budgetTok * 0.3 * CHARS_PER_TOKEN)) });
+        const results = await this.runToolCalls({ calls, tools, sink, step, signal, mode, allowAlways, chatId, chat, findTool, onAutoLoad, waiting, resultCap: Math.max(3000, Math.floor(budgetTok * 0.3 * CHARS_PER_TOKEN)) });
+        // El usuario cerró la pregunta: el siguiente paso solo responde con texto y el turno termina.
+        if (results.some((r) => r.name === 'ask_user' && /cerró la pregunta sin responder/.test(String(r.content)))) textOnly = true;
         // Detector de bucles: la misma llamada con los mismos argumentos una y otra vez (típico de modelos locales)
-        let loopy = 0;
-        for (const c of calls) { const k = callKey(c); const n = (repeats.get(k) || 0) + 1; repeats.set(k, n); loopy = Math.max(loopy, n); }
+        let loopy = 0, loopCall = null;
+        for (const c of calls) { const k = callKey(c); const n = (repeats.get(k) || 0) + 1; repeats.set(k, n); if (n > loopy) { loopy = n; loopCall = c; } }
         // Barridos: la misma herramienta sobre el mismo objetivo en pasos seguidos, cambiando solo la posición
         const sk = calls.length === 1 ? sweepKey(calls[0]) : null;
         sweep = sk && sk === lastSweep ? sweep + 1 : 1; lastSweep = sk;
         if (sweep >= 8 && loopy < 3) {
           const lastRes = results[results.length - 1];
           if (lastRes) lastRes.content += `\n\n[Aviso de Nexo: llevas ${sweep} pasos seguidos con ${calls[0].name} sobre lo mismo cambiando solo la posición. Pide de una vez el rango que necesitas (o usa search_files para encontrar el dato) y responde al usuario.]`;
-          if (sweep >= 14) { convo.push(...results); sink.notice('Detuve un barrido repetitivo: el modelo avanzaba de poco en poco sin terminar.'); step = sink.nextStep(); finished = await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat }); break; }
+          if (sweep >= 14) { convo.push(...results); sink.notice('Detuve un barrido repetitivo: el modelo avanzaba de poco en poco sin terminar.'); step = sink.nextStep(); finished = await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat, reason: `avanzaba de poco en poco con ${calls[0].name}` }); break; }
         }
         if (loopy >= 3) {
+          // El aviso depende de la herramienta: el texto genérico anterior hablaba de "nombres de función" y archivos,
+          // y los modelos pequeños se inventaban a partir de él búsquedas que nadie había pedido.
           const last = results[results.length - 1];
-          if (last) last.content += `\n\n[Aviso de Nexo: ya has hecho esta misma llamada ${loopy} veces con los mismos argumentos y el resultado no cambia. No la repitas: usa la información que ya tienes o cambia de estrategia. Si una búsqueda no encuentra nada, el patrón está mal: busca algo más simple (p. ej. solo el nombre de la función) o lee el archivo con read_file.]`;
-          if (loopy >= 5) { convo.push(...results); sink.notice('Detuve un bucle: el modelo repetía la misma acción sin avanzar.'); step = sink.nextStep(); finished = await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat }); break; }
+          if (last) last.content += loopHint(loopCall, loopy);
+          if (loopy >= 5) { convo.push(...results); sink.notice('Detuve un bucle: el modelo repetía la misma acción sin avanzar.'); step = sink.nextStep(); finished = await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat, reason: `repetía ${loopCall.name} sin avanzar` }); break; }
         }
-        // El modelo pidió algo que no estaba en el conjunto compacto: el siguiente paso envía todas las herramientas.
+        // El modelo pidió algo que no existe ni se pudo cargar: el siguiente paso envía todas las herramientas.
         if (compact && calls.some((c) => !tools.some((t) => t.name === c.name))) needFull = true;
         convo.push(...results);
-        // tool_search pudo cargar nuevas herramientas MCP
         if (calls.some((c) => c.name === 'tool_search')) toolsSize = measureTools();
         step = sink.nextStep();
       }
       if (!finished && !signal.aborted) {
         sink.notice(`Se alcanzó el límite de ${maxSteps} pasos de este agente; resumo lo hecho hasta ahora.`);
         step = sink.nextStep();
-        await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat });
+        await this.finalAnswer({ convo, resolved, sink, signal, step, agent, chat, reason: `llegó al límite de ${maxSteps} pasos` });
       }
     } finally {
       if (resolved.localId) llama.release(resolved.localId);
@@ -749,25 +860,45 @@ ${t}` });
     return { text: finalText, label: resolved.label, ref: resolved.ref };
   }
 
-  /** Pide al modelo una respuesta final sin herramientas (resumen de lo hecho y lo que falta). */
-  async finalAnswer({ convo, resolved, sink, signal, step, agent, chat }) {
-    const msgs = this.trimToContext([...convo, { role: 'user', content: '[Nexo] No uses más herramientas. Responde ya al usuario: qué has hecho, qué resultados tienes y qué falta. Sé estrictamente honesto: menciona SOLO cambios y resultados que las herramientas confirmaron arriba (si no llegaste a editar ningún archivo o no verificaste, dilo claramente). No inventes salidas de comandos.' }], resolved.ctx || 8192, 0).map(stripPrivate);
+  /**
+   * Pide al modelo una respuesta final sin herramientas (resumen de lo hecho y lo que falta).
+   * Los modelos locales a veces responden con OTRA llamada a herramienta escrita como texto (<tool_call>…): ese marcado
+   * ya no llega al chat (se filtra en providers.js); si no queda texto, se reintenta una vez y, si tampoco, se explica
+   * qué pasó en lugar de dejar la respuesta vacía o mostrar el marcado crudo.
+   */
+  async finalAnswer({ convo, resolved, sink, signal, step, agent, chat, reason }) {
+    const asks = [
+      '[Nexo] Ya no tienes herramientas disponibles. Responde ya al usuario en texto normal: qué has hecho, qué resultados tienes y qué falta. Sé estrictamente honesto: menciona SOLO cambios y resultados que las herramientas confirmaron arriba (si no llegaste a hacer algo o no lo verificaste, dilo claramente). No inventes salidas de comandos ni cosas que el usuario no pidió.',
+      '[Nexo] Escribe SOLO texto para el usuario, sin llamar a ninguna herramienta ni escribir etiquetas. En 2-4 frases: qué conseguiste, qué no y qué propones hacer ahora.'
+    ];
+    const attempted = new Set();
     try {
-      for await (const ev of streamChat(resolved.target, { messages: msgs, tools: [], signal, temperature: chat?.temperature ?? agent.temperature })) {
-        if (ev.type === 'text') { sink.text(ev.delta, step); sink.status('writing'); }
+      for (const ask of asks) {
+        const msgs = this.trimToContext([...convo, { role: 'user', content: ask }], resolved.ctx || 8192, 0).map(stripPrivate);
+        let text = '';
+        for await (const ev of streamChat(resolved.target, { messages: msgs, tools: [], signal, temperature: chat?.temperature ?? agent.temperature })) {
+          if (ev.type === 'text') { text += ev.delta; sink.text(ev.delta, step); sink.status('writing'); }
+          else if (ev.type === 'tool_attempt') attempted.add(ev.name);
+        }
+        if (text.trim() || signal.aborted) return true;
       }
-      return true;
     } catch (e) { if (!signal.aborted) sink.notice(`No se pudo obtener la respuesta final: ${e.message}`); return false; }
+    const done = sink.blocks.filter((b) => b.type === 'tool' && b.status === 'done').map((b) => b.name);
+    const uniq = [...new Set(done)].slice(0, 6);
+    sink.text(`No he podido terminar esta tarea: el modelo ${reason || 'se atascó'}${attempted.size ? ` e intentaba seguir usando ${[...attempted].join(', ')}` : ''}.${uniq.length ? ` Llegué a usar: ${uniq.join(', ')}.` : ''} Dime con más detalle qué necesitas o prueba con un modelo más capaz para esta tarea.`, step);
+    return true;
   }
 
-  async runToolCalls({ calls, tools, sink, step, signal, mode, allowAlways, chatId, chat, resultCap = 20000 }) {
+  async runToolCalls({ calls, tools, sink, step, signal, mode, allowAlways, chatId, chat, findTool, onAutoLoad, waiting = (fn) => fn(), resultCap = 20000 }) {
     const exec = async (call) => {
-      const tool = tools.find((t) => t.name === call.name);
+      let tool = tools.find((t) => t.name === call.name);
+      // Existe pero no estaba en la lista activa (modo compacto o MCP sin cargar): se carga y se ejecuta igualmente.
+      if (!tool && findTool) { tool = findTool(call.name); if (tool) onAutoLoad?.(tool); }
       const block = sink.tool({ id: call.id, name: call.name, args: call.arguments, status: 'running', step, risk: tool?.risk, group: tool?.group, server: tool?.server, startedAt: Date.now() });
-      if (!tool) { block.status = 'error'; block.error = `Herramienta desconocida: ${call.name}`; sink.update(); return { role: 'tool', tool_call_id: call.id, name: call.name, content: block.error, isError: true }; }
+      if (!tool) { block.status = 'error'; block.error = `La herramienta «${call.name}» no existe.${tools.some((t) => t.name === 'tool_search') ? ' Usa tool_search para ver y cargar las disponibles.' : ' Usa solo las herramientas de tu lista.'}`; sink.update(); return { role: 'tool', tool_call_id: call.id, name: call.name, content: block.error, isError: true }; }
       if (needsApproval(tool, mode, allowAlways, this.getSettings().permissions?.overrides)) {
         block.status = 'awaiting'; sink.update();
-        const decision = await this.requestApproval({ chatId, tool: tool.name, group: tool.group, risk: tool.risk, args: call.arguments, description: tool.description, server: tool.server }, signal);
+        const decision = await waiting(() => this.requestApproval({ chatId, tool: tool.name, group: tool.group, risk: tool.risk, args: call.arguments, description: tool.description, server: tool.server }, signal));
         if (decision === 'always') { allowAlways[tool.name] = true; if (chat) { chat.allowAlways = allowAlways; } }
         if (decision === 'deny' || signal.aborted) {
           block.status = 'denied'; sink.update();
@@ -786,6 +917,9 @@ ${t}` });
       const messageId = this.runs.get(chatId)?.message?.id;
       try {
         const res = await tool.run(call.arguments || {}, { signal, sink: block, maxChars: resultCap, emitPlan: (items) => sink.plan(items), onComputerUse: () => this.emit('computer-use', { chatId }), checkpoint: (p) => this.checkpoint(chatId, messageId, p) });
+        if (chat?.recordingId && routines.isRecording(chat.recordingId)) {
+          routines.recordStep(chat.recordingId, { tool: tool.name, args: call.arguments });
+        }
         let text = typeof res === 'string' ? res : (res?.text ?? JSON.stringify(res));
         const post = await this.runHooks('after_tool', { tool: tool.name, args: call.arguments, result: text, chat }).catch(() => []);
         for (const h of post) if (h.out.trim()) text += `\n\n[hook] ${truncate(h.out.trim(), 4000)}`;
@@ -885,7 +1019,7 @@ ${t}` });
   }
 
   /** Envía un mensaje del usuario y genera la respuesta según el modo del chat. */
-  async send(chatId, { text, attachments = [], regenerateFrom } = {}) {
+  async send(chatId, { text, attachments = [], regenerateFrom, origin } = {}) {
     const chat = getChat(chatId);
     if (!chat) throw new Error('Chat no encontrado');
     if (this.runs.has(chatId)) throw new Error('Ya hay una respuesta en curso en este chat');
@@ -900,16 +1034,20 @@ ${t}` });
       });
       const sk = /^\/([a-z0-9][a-z0-9-]*)(?:\s+([\s\S]*))?$/i.exec((text || '').trim());
       const skillId = sk && getSkill(sk[1]) ? getSkill(sk[1]).id : null; // /nombre-de-skill lanza esa skill
-      chat.messages.push({ id: uid('m_'), role: 'user', content: text || '', attachments: saved, createdAt: Date.now(), ...(skillId ? { skillInvoke: skillId, skillArgs: (sk[2] || '').trim() } : {}) });
+      chat.messages.push({ id: uid('m_'), role: 'user', content: text || '', attachments: saved, createdAt: Date.now(), ...(skillId ? { skillInvoke: skillId, skillArgs: (sk[2] || '').trim() } : {}), ...(origin ? { origin } : {}) });
       if (chat.title === 'Nuevo chat' && text) chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 60) + (text.length > 60 ? '…' : '');
     }
+    // Chat de grupo (2–6 bots): responde el bot o los bots a los que les toca.
+    if (chat.botIds?.length > 1) return this.sendGroup(chat, { origin });
     const agent = getAgent(chat.agentId);
-    const message = { id: uid('m_'), role: 'assistant', agentId: agent.id, agentName: agent.name, createdAt: Date.now(), status: 'starting' };
+    const bot = chat.botId ? getBot(chat.botId) : null;
+    const message = { id: uid('m_'), role: 'assistant', agentId: agent.id, agentName: bot ? bot.name : agent.name, ...(bot ? { botId: bot.id } : {}), createdAt: Date.now(), status: 'starting' };
     chat.messages.push(message);
     saveChat(chat);
     this.emit('chat-meta', { chatId, title: chat.title });
     const controller = new AbortController();
-    this.runs.set(chatId, { controller, message, steer: [], opencode: agent.runner === 'opencode' });
+    this.runs.set(chatId, { controller, message, steer: [], opencode: agent.runner === 'opencode', origin });
+    if (bot) setBotStatus(bot.id, 'working', String(text || '').replace(/\s+/g, ' ').slice(0, 80));
     this.emitMessage(chatId, message, true);
     const t0 = Date.now();
     try {
@@ -924,6 +1062,7 @@ ${t}` });
       else { message.status = 'error'; message.error = e.message || String(e); }
     } finally {
       message.durationMs = Date.now() - t0;
+      if (bot) { recordBotTask(bot.id, { tokens: (message.usage?.input || 0) + (message.usage?.output || 0), durationMs: message.durationMs }); setBotStatus(bot.id, 'idle'); }
       this.runs.delete(chatId);
       if (message._pending) { clearTimeout(message._pending); message._pending = null; }
       delete message._lastEmit;
@@ -935,6 +1074,144 @@ ${t}` });
     return message;
   }
 
+
+  // ───────── Bots (estilo Grok Bot) ─────────
+
+  /** Texto de la respuesta de un mensaje del asistente. */
+  static textOf(m) { return (m?.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim(); }
+
+  /** Conversación propia del bot (se crea si no existe o se borró). */
+  ensureBotChat(bot) {
+    if (bot.chatId && getChat(bot.chatId)) return bot.chatId;
+    const c = createChat({ title: bot.name, agentId: bot.agentId || 'assistant', model: bot.model || null, botId: bot.id });
+    updateBot(bot.id, { chatId: c.id });
+    this.emit('chat-meta', { chatId: c.id, title: c.title });
+    return c.id;
+  }
+
+  async waitIdle(chatId, maxMs = 30 * 60e3) {
+    const t0 = Date.now();
+    while (this.runs.has(chatId)) {
+      if (Date.now() - t0 > maxMs) throw new Error('El bot lleva demasiado tiempo ocupado; inténtalo más tarde.');
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+
+  /** Cola por conversación: los encargos a un bot (rutinas, mensajes de otros bots) se hacen de uno en uno. */
+  enqueue(chatId, job) {
+    this.queues ||= new Map();
+    const prev = this.queues.get(chatId) || Promise.resolve();
+    const next = prev.catch(() => { }).then(async () => { await this.waitIdle(chatId); return job(); });
+    this.queues.set(chatId, next.catch(() => { }));
+    return next;
+  }
+
+  /**
+   * Mensaje de un bot (o de Nexo) a otro bot: el destinatario lo trabaja en su propia conversación y su respuesta
+   * vuelve a la conversación del remitente, que se "despierta" para seguir (traspasos entre Bots de Grok Bot).
+   */
+  async messageBot({ fromBotId, fromChatId, to, message }) {
+    const target = findBot(to);
+    if (!target) throw new Error(`No hay ningún bot «${to}».`);
+    if (target.id === fromBotId) throw new Error('No puedes enviarte un mensaje a ti mismo.');
+    const hop = (this.runs.get(fromChatId)?.origin?.hop || 0) + 1;
+    if (hop > 3) throw new Error('Ya hay demasiados traspasos seguidos entre bots: termina tú la tarea o responde al usuario.');
+    const from = fromBotId ? getBot(fromBotId) : null;
+    const targetChat = this.ensureBotChat(target);
+    this.enqueue(targetChat, async () => {
+      const reply = await this.send(targetChat, { text: `📨 Mensaje de ${from ? `«${from.name}»` : 'Nexo'} (otro bot del equipo):\n\n${message}\n\n[Contesta a este mensaje con tu trabajo. Si te falta información para hacerlo, dilo en una frase en vez de adivinar; usa herramientas solo si la tarea las necesita de verdad.]`, origin: { kind: 'bot', fromBotId: fromBotId || null, fromChatId, hop } });
+      const answer = Engine.textOf(reply) || (reply?.error ? `No pude hacerlo: ${reply.error}` : '(sin respuesta)');
+      if (!getChat(fromChatId)) return;
+      this.enqueue(fromChatId, () => this.send(fromChatId, { text: `📨 Respuesta de «${target.name}»:\n\n${answer}`, origin: { kind: 'bot-reply', fromBotId: target.id, hop } })).catch((e) => console.error('respuesta de bot', e?.message || e));
+    }).catch((e) => console.error('message_bot', e?.message || e));
+    return `Mensaje enviado a ${target.name}. Lo trabajará en su propia conversación y su respuesta llegará a esta conversación cuando termine (no la esperes).`;
+  }
+
+  /** Chat de grupo: responde el bot (o bots) a los que les toca, cada uno con su propio mensaje. */
+  async sendGroup(chat, { origin } = {}) {
+    const members = chat.botIds.map(getBot).filter(Boolean);
+    if (!members.length) throw new Error('Este chat de grupo ya no tiene bots.');
+    saveChat(chat);
+    this.emit('chat-meta', { chatId: chat.id, title: chat.title });
+    const controller = new AbortController();
+    const run = { controller, message: null, steer: [], origin };
+    this.runs.set(chat.id, run);
+    let last = null;
+    try {
+      const who = await this.pickResponders(chat, members, controller.signal);
+      for (const bot of who) {
+        if (controller.signal.aborted) break;
+        last = await this.botTurn(chat, bot, controller, run);
+      }
+    } finally {
+      this.runs.delete(chat.id);
+      saveChat(chat, true);
+      this.emit('run-end', { chatId: chat.id, message: last });
+    }
+    return last;
+  }
+
+  async botTurn(chat, bot, controller, run) {
+    const agent = getAgent(bot.agentId || 'assistant');
+    const message = { id: uid('m_'), role: 'assistant', agentId: agent.id, agentName: bot.name, botId: bot.id, createdAt: Date.now(), status: 'starting', blocks: [] };
+    chat.messages.push(message);
+    run.message = message;
+    saveChat(chat);
+    this.emitMessage(chat.id, message, true);
+    const sink = this.makeSink(message.blocks, () => this.emitMessage(chat.id, message), {
+      onModel: (r) => { message.model = r.ref; message.modelName = r.label; },
+      onUsage: (u, t) => { message.usage = accumulateUsage(message.usage, u, t); },
+      onStatus: (s) => { message.status = s; }
+    });
+    run.sink = sink;
+    setBotStatus(bot.id, 'working', `Chat de grupo «${chat.title}»`);
+    const t0 = Date.now();
+    try {
+      const history = this.historyToMessages(chat, { uptoIndex: chat.messages.length - 1, asBotId: bot.id });
+      history.push({ role: 'user', content: `[Te toca a ti, «${bot.name}»] Responde ahora al último mensaje del usuario, en primera persona y con brevedad. Usa herramientas solo si te pide una tarea concreta.` });
+      await this.agentLoop({ chatId: chat.id, agent, ref: bot.model || chat.model || agent.model || null, messages: history, sink, signal: controller.signal, chat, bot });
+      message.status = controller.signal.aborted ? 'stopped' : 'done';
+    } catch (e) {
+      if (controller.signal.aborted || e.name === 'AbortError') message.status = 'stopped';
+      else { message.status = 'error'; message.error = e.message || String(e); }
+    } finally {
+      message.durationMs = Date.now() - t0;
+      if (message._pending) { clearTimeout(message._pending); message._pending = null; }
+      delete message._lastEmit;
+      setBotStatus(bot.id, 'idle');
+      recordBotTask(bot.id, { tokens: (message.usage?.input || 0) + (message.usage?.output || 0), durationMs: message.durationMs });
+      saveChat(chat, true);
+      this.emitMessage(chat.id, message, true);
+    }
+    return message;
+  }
+
+  /** ¿Quién responde en el grupo? @menciones (o @todos), un nombre citado, o lo decide un modelo según el trabajo de cada bot. */
+  async pickResponders(chat, members, signal) {
+    const last = [...chat.messages].reverse().find((m) => m.role === 'user');
+    const text = String(last?.content || '');
+    const n = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const t = n(text);
+    if (/@(todos|everyone|all)\b/.test(t)) return members;
+    const mentioned = members.map((b) => [b, t.indexOf('@' + n(b.name))]).filter((x) => x[1] >= 0).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
+    if (mentioned.length) return mentioned;
+    const named = members.filter((b) => new RegExp(`(^|[^\\p{L}\\p{N}])${n(b.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'u').test(t));
+    if (named.length === 1) return named;
+    if (members.length === 1) return members;
+    try {
+      const resolved = await this.resolveTarget(chat.model || await this.defaultModelRef());
+      const before = chat.messages.slice(-8, -1).map((m) => (m.role === 'user' ? `Usuario: ${String(m.content || '').slice(0, 300)}` : `${m.agentName}: ${Engine.textOf(m).slice(0, 300)}`)).join('\n');
+      const prompt = `Chat de grupo entre el usuario y estos bots:\n${members.map((b) => `- ${b.name}: ${jobOf(b)}`).join('\n')}\n\n${before ? `Mensajes anteriores:\n${before}\n\n` : ''}Último mensaje del usuario: ${text.slice(0, 1500)}\n\n¿Qué bot o bots deben responder? Normalmente uno: el que mejor encaja por su trabajo. Contesta SOLO con los nombres, separados por comas.`;
+      if (resolved.localId) llama.acquire(resolved.localId);
+      let out = '';
+      try { out = await complete(resolved.target, [{ role: 'user', content: prompt }], { signal, maxTokens: 40, temperature: 0, reasoningEffort: 'none' }); }
+      finally { if (resolved.localId) llama.release(resolved.localId); }
+      const o = n(out);
+      const picked = members.filter((b) => o.includes(n(b.name)));
+      if (picked.length) return picked.slice(0, 3);
+    } catch (e) { if (signal.aborted) throw e; }
+    return [members[0]];
+  }
 
   /** Git automático (estilo Aider): si el proyecto es un repositorio, confirma los archivos que tocó el agente con un mensaje claro. Opcional en Ajustes. */
   async gitAutoCommit(chat, message) {
@@ -1114,6 +1391,9 @@ function accumulateUsage(prev = {}, u, t) {
     input: (prev.input || 0) + (u.input || 0),
     output: (prev.output || 0) + (u.output || 0),
     tps: raw ? Math.round(raw * 10) / 10 : undefined,
-    firstToken: prev.firstToken || t.firstToken
+    firstToken: prev.firstToken || t.firstToken,
+    // Medidor de contexto: lo que ocupó la ÚLTIMA petición (no la suma de todos los pasos) y la ventana real cargada
+    last: u.input || prev.last || 0,
+    ctx: t?.ctx || prev.ctx || 0
   };
 }

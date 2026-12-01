@@ -165,7 +165,10 @@ export function planModel(metaIn, budget, opts = {}) {
       const shared = m.fileSize - m.tokenEmbd - m.expert + kv + compute + mmproj;
       if (shared <= vram) {
         const expPerLayer = m.expert / m.layers;
-        const expOnGpuLayers = Math.max(0, Math.min(m.layers, Math.floor((vram - shared) / expPerLayer)));
+        // Margen extra: los búferes de cálculo/visión reales superan la estimación (~0,6 GB medidos en el 30B-A3B con 12 GB).
+        // Si la VRAM se llena, Windows desborda a memoria compartida y el modelo se queda minutos sin procesar el prompt.
+        const moeMargin = Math.min(900 * MiB, vram * 0.07);
+        const expOnGpuLayers = Math.max(0, Math.min(m.layers, Math.floor((vram - moeMargin - shared) / expPerLayer)));
         const cpuMoeLayers = m.layers - expOnGpuLayers;
         const expCpu = cpuMoeLayers * expPerLayer;
         const frac = m.expertUsed / m.expertCount;
@@ -229,11 +232,15 @@ export function recommendContext(meta, budget, opts = {}) {
     // No cabe entero en GPU: contexto moderado y caché comprimida para no robar capas a la GPU.
     // Solo las definiciones de herramientas + el prompt del sistema ya ocupan ~8k tokens, y con 8192 el modelo se quedaba sin
     // hueco para responder (se cortaba a los 9-20 tokens).
-    const base = usable.find((x) => x.ctx === 8192) || usable[usable.length - 1] || options[0];
+    // Base = el contexto MÁS PEQUEÑO permitido (16k). Antes se tomaba el último de la lista (el máximo del
+    // modelo, p. ej. 262144) porque 8192 ya no está por debajo del mínimo: el KV iba entero a RAM y se
+    // generaba a ~2 tok/s con un primer token de casi 3 minutos.
+    const base = usable[0] || options.find((x) => x.ctx === 8192) || options[0];
     const baseP = base.q8_0.fits ? base.q8_0 : base.f16;
     // El contexto extra casi no cuesta capas en GPU (la caché va sobre todo a RAM): subir hasta 32k mientras se conserve ≥80 % de las capas.
     // Solo se sube por encima de 16k si cabe ENTERO en GPU (si no, la velocidad cae mucho: 44 → 17 tok/s en el 14B).
     const good = usable.filter((x) => x.ctx >= 16384 && x.ctx <= 32768 && x.q8_0.fits && x.q8_0.mode === 'gpu').pop();
+    // (Probado 2026-11-24: subir un MoE a 32k en una GPU de 12 GB desbordó la VRAM y el primer bloque no terminó en 4 min. Se queda en 16k.)
     const o = good || base;
     const p = o.q8_0.fits ? o.q8_0 : o.f16;
     pick = { ctx: o.ctx, kvType: p === o.q8_0 ? 'q8_0' : 'f16', plan: p, reason: p.fits ? `El modelo no cabe entero en tu GPU; con ${o.ctx.toLocaleString('es-ES')} tokens se reparte GPU+RAM (${p.gpuLayers}/${p.totalLayers} capas en GPU). Las herramientas y el prompt ocupan ~8k tokens, por eso se usa un contexto amplio (hasta 32k, casi sin coste en velocidad).` : 'El modelo no cabe en la memoria disponible ni con contexto reducido. Usa una cuantización más pequeña.' };

@@ -37,6 +37,11 @@ export function createChat(data = {}) {
     toolsOverride: null, permissionMode: null, messages: [], folder: data.folder || null,
     workspace: data.workspace || null, opencodeModel: data.opencodeModel ?? null, opencodeVariant: data.opencodeVariant ?? null, reasoningEffort: data.reasoningEffort || null
   };
+  // Chats de bots (conversación propia de un bot o chat de grupo) y de canales de mensajería: antes se perdían estos
+  // campos al crear el chat y el bot no recibía su memoria ni sus instrucciones.
+  if (data.botId) chat.botId = data.botId;
+  if (Array.isArray(data.botIds) && data.botIds.length) chat.botIds = data.botIds.slice(0, 6);
+  if (data.channelId) { chat.channelId = data.channelId; chat.channelUser = data.channelUser || null; }
   chats.set(chat.id, chat);
   getIndex().push(meta(chat));
   saveChat(chat, true);
@@ -46,7 +51,11 @@ export function createChat(data = {}) {
 
 function meta(c) {
   const lastUser = [...c.messages].reverse().find((m) => m.role === 'user');
-  return { id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt, agentId: c.agentId, model: c.model, mode: c.mode, pinned: !!c.pinned, preview: (lastUser?.content || '').slice(0, 90), count: c.messages.length };
+  const m = { id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt, agentId: c.agentId, model: c.model, mode: c.mode, pinned: !!c.pinned, preview: (lastUser?.content || '').slice(0, 90), count: c.messages.length };
+  if (c.botId) m.botId = c.botId;
+  if (c.botIds?.length) m.botIds = c.botIds;
+  if (c.channelId) { m.channelId = c.channelId; m.channelUser = c.channelUser; }
+  return m;
 }
 
 export function saveChat(chat, immediate = false) {
