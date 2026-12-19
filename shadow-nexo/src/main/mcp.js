@@ -20,8 +20,8 @@ export const MCP_PRESETS = [
   { id: 'git', name: 'Git', desc: 'Operaciones git sobre repositorios.', command: 'uvx', args: ['mcp-server-git'], needs: 'uv (Python)' },
   { id: 'playwright', name: 'Playwright (navegador)', desc: 'Automatización avanzada de navegador.', command: 'npx', args: ['-y', '@playwright/mcp@latest'], needs: 'Node.js' },
   { id: 'github', name: 'GitHub', desc: 'Repos, issues y PRs (requiere token).', command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'], env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' }, needs: 'Node.js' },
-  { id: 'brave-search', name: 'Brave Search', desc: 'Búsqueda web con API de Brave.', command: 'npx', args: ['-y', '@modelcontextprotocol/server-brave-search'], env: { BRAVE_API_KEY: '' }, needs: 'Node.js' },
-  { id: 'sqlite', name: 'SQLite', desc: 'Consultar bases de datos SQLite.', command: 'uvx', args: ['mcp-server-sqlite', '--db-path', '{HOME}/nexo.db'], needs: 'uv (Python)' },
+  { id: 'brave-search', name: 'Brave Search', desc: 'Búsqueda web con API de Brave.', command: 'npx', args: ['-y', '@brave/brave-search-mcp-server'], env: { BRAVE_API_KEY: '' }, needs: 'Node.js' },
+  { id: 'sqlite', name: 'SQLite', desc: 'Consultar bases de datos SQLite.', command: 'uvx', args: ['--with', 'mcp==1.*', 'mcp-server-sqlite', '--db-path', '{HOME}/nexo.db'], needs: 'uv (Python)' },
   { id: 'context7', name: 'Context7 (documentación)', desc: 'Documentación actualizada de librerías.', url: 'https://mcp.context7.com/mcp', transport: 'http' },
   { id: 'everything', name: 'Everything (pruebas)', desc: 'Servidor de ejemplo con todas las capacidades.', command: 'npx', args: ['-y', '@modelcontextprotocol/server-everything'], needs: 'Node.js' }
 ];

@@ -46,7 +46,7 @@ export function addJob({ name, agentId = 'cerebro', prompt, type, minutes, time,
     job.minutes = Number(minutes);
     if (!(job.minutes >= 1)) throw new Error('"minutes" debe ser un número ≥ 1.');
   } else if (t === 'daily') {
-    if (!/^\d{1,2}:\d{2}$/.test(String(time || ''))) throw new Error('"time" debe tener formato HH:MM (24 h).');
+    if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(String(time || ''))) throw new Error('"time" debe tener formato HH:MM (24 h).');
     job.time = String(time);
     if (Array.isArray(days) && days.length) job.days = days.map(Number).filter((d) => d >= 0 && d <= 6);
   } else throw new Error('type debe ser once, interval o daily.');

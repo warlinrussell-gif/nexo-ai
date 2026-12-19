@@ -4,7 +4,7 @@ import { truncate } from './util.js';
 
 // fetch con tiempo límite (20 s) salvo que la llamada traiga su propia señal
 const tfetch = (u, o = {}) => fetch(u, { signal: AbortSignal.timeout(20000), ...o });
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${(process.versions.chrome || '140').split('.')[0]}.0.0.0 Safari/537.36`;
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#x2F': '/', hellip: '…', mdash: '—', ndash: '–', laquo: '«', raquo: '»', iexcl: '¡', iquest: '¿', ntilde: 'ñ', Ntilde: 'Ñ', aacute: 'á', eacute: 'é', iacute: 'í', oacute: 'ó', uacute: 'ú', uuml: 'ü', copy: '©', reg: '®', euro: '€' };
 export function decodeEntities(s) {

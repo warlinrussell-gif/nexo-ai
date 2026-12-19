@@ -20,9 +20,15 @@ import { CONNECTORS, connectorsState } from './conectores.js';
 import * as skills from './skills.js';
 import * as agents from './agents.js';
 import * as chats from './chats.js';
-import { Engine } from './engine.js';
+import { Engine, chatUsageTotals } from './engine.js';
+import * as codepanel from './codepanel.js';
+import { listCommands, completePaths } from './commands.js';
+import { PERMISSION_MODES, normMode } from './permrules.js';
+import { backgroundList, backgroundKill } from './tools.js';
+import { isTrusted, projectSettings } from './projectcfg.js';
 import * as opencode from './opencode.js';
 import { browser, setBrowserEngine, closeBrowserEngine } from './browser.js';
+import { urlArg } from './browser-tool.js';
 import { extBridge, BRIDGE_PORT } from './ext-bridge.js';
 import crypto from 'node:crypto';
 import * as plugins from './plugins.js';
@@ -123,7 +129,7 @@ const DEFAULT_SETTINGS = {
   defaultModel: null, defaultAgent: 'assistant', customInstructions: '', workspace: '',
   permissions: { mode: 'smart' }, toolsEnabled: true, reasoningEffort: 'auto',
   ctx: 8192, autoCtx: true, autoCompact: true, hooks: [], opencode: { path: '', model: '', autoApprove: false }, kvType: 'f16', threads: 0, parallel: 1, autoUnloadMinutes: 30, reserveVramMB: 700, autoSwap: true, backendOverride: '',
-  voice: { stt: 'whisper-local', whisperModel: 'small-q5_1', language: 'es', tts: 'system', systemVoice: '', piperVoice: 'es_ES-davefx-medium', openaiVoice: 'alloy', elevenVoice: '', rate: 1, autoSpeak: false, wakeWord: 'jarvis', jarvisAgent: 'jarvis', jarvisModel: '', hotkey: 'CommandOrControl+Shift+Space', vadThreshold: 0.5, silenceMs: 900 },
+  voice: { stt: 'whisper-local', whisperModel: 'small-q5_1', language: 'es', tts: 'system', systemVoice: '', piperVoice: 'es_MX-claude-high', openaiVoice: 'alloy', elevenVoice: '', rate: 1, autoSpeak: false, wakeWord: 'jarvis', jarvisAgent: 'jarvis', jarvisModel: '', hotkey: 'CommandOrControl+Shift+Space', vadThreshold: 0.5, silenceMs: 700, inputDevice: '', outputDevice: '', pttKey: 'F8' },
   web: { searchEngine: 'auto', searxngUrl: '' },
   computer: { hideWindow: true, maxScreenshotWidth: 1366, screenshotAfterAction: true },
   browser: { autoOpen: true, engine: 'embedded' },
@@ -220,6 +226,8 @@ async function initCore() {
   engine.on('chat-meta', (p) => send('chat-meta', p));
   engine.on('run-end', (p) => { send('run-end', p); endComputerUse(); });
   engine.on('computer-use', () => startComputerUse());
+  // Avisos del motor (p. ej. terminó un proceso en segundo plano)
+  engine.on('notify', (p) => { send('toast', { type: 'info', text: p.text }); send('code-notify', p); });
   // Bots (réplica de Grok Bot): cada bot tiene UNA conversación propia; al borrarlo se van su chat y sus rutinas.
   bots.setHooks({
     createChatFor: (b) => engine.ensureBotChat(b),
@@ -249,6 +257,8 @@ async function initCore() {
   scanHardware().catch(() => { });
   mcp.connectAll().catch(() => { });
   autoDetectLocalServers().catch(() => { });
+  providers.onProvidersChange(() => send('providers-changed', {}));
+  providers.refreshLimits().catch(() => { });
 }
 
 async function autoDetectLocalServers() {
@@ -578,7 +588,7 @@ const api = {
   // Navegador
   'browser.show': (b) => browser.show(b),
   'browser.hide': () => browser.hide(),
-  'browser.navigate': (u) => browser.navigate(u),
+  'browser.navigate': (u) => browser.navigate(urlArg(u)),
   'browser.back': () => browser.back(),
   'browser.forward': () => browser.forward(),
   'browser.reload': () => browser.reload(),
@@ -596,8 +606,21 @@ const api = {
   },
   'voice.synthesize': (text, opts) => { const s = getSettings().voice; return voice.synthesize(text, { engine: s.tts, voice: s.piperVoice, speed: s.rate, openaiVoice: s.openaiVoice, elevenVoice: s.elevenVoice, ...opts }); },
   'voice.stop': () => voice.stopWhisper(),
+  // Deja cargados Whisper y la voz Piper (sin activar el modo voz) para que «Iniciar» responda al momento.
+  'voice.preload': () => { const s = getSettings().voice || {}; voice.warm({ engine: s.stt, model: s.whisperModel, tts: s.tts, piperVoice: s.piperVoice, rate: s.rate }).catch(() => { }); return true; },
   // La interfaz avisa cuando empieza o termina el modo voz: se precarga Whisper y el motor responde sin "pensamiento".
-  'voice.warm': (on) => { globalThis.__nexoVoiceOn = !!on; if (on) { const s = getSettings().voice || {}; voice.warm({ engine: s.stt, model: s.whisperModel }).catch(() => { }); } return true; },
+  // La interfaz avisa cuando empieza o termina el modo voz: se precarga Whisper y el motor responde sin "pensamiento".
+  'voice.warm': (on, opts = {}) => {
+    globalThis.__nexoVoiceOn = !!on;
+    if (on) {
+      const all = getSettings(), s = all.voice || {};
+      voice.warm({ engine: s.stt, model: s.whisperModel, tts: s.tts, piperVoice: s.piperVoice, rate: s.rate }).catch(() => { });
+      // Precarga el modelo local que va a contestar (NAVY o el del chat) para que la primera respuesta no espere a cargarlo.
+      const ref = opts.model || (opts.mode === 'jarvis' ? s.jarvisModel : '') || all.defaultModel || '';
+      if (String(ref).startsWith('local:')) models.listLocalModels().then((list) => { const mm = list.find((x) => x.id === String(ref).slice(6)); if (mm) return llama.ensureLoaded(mm); }).catch(() => { });
+    }
+    return true;
+  },
 
   // Aprobaciones
   'question.respond': (id, answer) => { pendingQuestions.get(id)?.(answer || null); },
@@ -782,6 +805,67 @@ const api = {
   'messaging.stop': (id) => messaging.stopChannel(id),
   'messaging.startAll': () => messaging.startAll(),
   'messaging.stopAll': () => messaging.stopAll(),
+
+  // ───── Modo código (paridad con Claude Code): comandos, @archivos, permisos, cambios, git, terminal, tareas ─────
+  'code.info': async (chatId) => {
+    const c = chatId ? chats.getChat(chatId) : null;
+    const s = getSettings();
+    const ws = engine.workspaceFor(c);
+    const ps = projectSettings(ws);
+    const mode = normMode(c?.permissionMode) || normMode(ps.permissions.defaultMode) || normMode(s.permissions?.mode) || 'smart';
+    return { workspace: ws, mode, modes: PERMISSION_MODES, effort: c?.reasoningEffort || s.reasoningEffort || 'auto', model: c?.model || null, modelLabel: await engine.modelLabel(c?.model || await engine.defaultModelRef()), trusted: isTrusted(ws, s), projectHooks: ps.hooks.length, running: c ? engine.runs.has(c.id) : false };
+  },
+  'code.setMode': (chatId, mode) => {
+    const m = normMode(mode);
+    if (!m) throw new Error('Modo desconocido');
+    const c = chats.getChat(chatId);
+    if (!c) throw new Error('Chat no encontrado');
+    c.permissionMode = m;
+    chats.saveChat(c, true);
+    send('chat-meta', { chatId, title: c.title, permissionMode: m });
+    return m;
+  },
+  'code.setEffort': (chatId, effort) => { const c = chats.getChat(chatId); if (!c) throw new Error('Chat no encontrado'); c.reasoningEffort = effort; chats.saveChat(c, true); return effort; },
+  'code.setWorkspace': async (chatId, folder) => {
+    let p = folder;
+    if (!p) { const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] }); if (r.canceled) return null; p = r.filePaths[0]; }
+    const c = chats.getChat(chatId);
+    if (!c) throw new Error('Chat no encontrado');
+    c.workspace = p;
+    chats.saveChat(c, true);
+    send('chat-meta', { chatId, title: c.title, workspace: p });
+    return p;
+  },
+  'code.commands': (chatId) => listCommands(engine.workspaceFor(chatId ? chats.getChat(chatId) : null), paths.getDataDir(), skills.listSkills()),
+  'code.complete': (chatId, partial) => completePaths(engine.workspaceFor(chatId ? chats.getChat(chatId) : null), partial || ''),
+  'code.usage': (chatId) => { const c = chats.getChat(chatId); return c ? chatUsageTotals(c) : null; },
+  'code.changes': (chatId) => codepanel.chatChanges(chatId),
+  'code.fileDiff': (chatId, p) => codepanel.chatFileDiff(chatId, p),
+  'code.revertFile': (chatId, p) => codepanel.chatRevertFile(chatId, p),
+  'code.openPath': async (p) => { const e = await shell.openPath(p); if (e) throw new Error(e); return true; },
+  'code.reveal': (p) => { shell.showItemInFolder(p); return true; },
+  'git.status': (chatId) => codepanel.gitStatus(engine.workspaceFor(chatId ? chats.getChat(chatId) : null)),
+  'git.diff': (chatId, file, staged) => codepanel.gitDiff(engine.workspaceFor(chatId ? chats.getChat(chatId) : null), file, { staged }),
+  'git.stage': (chatId, files) => codepanel.gitStage(engine.workspaceFor(chats.getChat(chatId)), files || []),
+  'git.unstage': (chatId, files) => codepanel.gitStage(engine.workspaceFor(chats.getChat(chatId)), files || [], true),
+  'git.discard': (chatId, file) => codepanel.gitDiscard(engine.workspaceFor(chats.getChat(chatId)), file),
+  'git.commit': (chatId, message, all) => codepanel.gitCommit(engine.workspaceFor(chats.getChat(chatId)), message, { all }),
+  'git.push': (chatId) => codepanel.gitPush(engine.workspaceFor(chats.getChat(chatId))),
+  'git.pull': (chatId) => codepanel.gitPull(engine.workspaceFor(chats.getChat(chatId))),
+  'git.checkout': (chatId, branch, create) => codepanel.gitCheckout(engine.workspaceFor(chats.getChat(chatId)), branch, { create }),
+  'git.pr': (chatId, opts) => codepanel.gitPr(engine.workspaceFor(chats.getChat(chatId)), opts || {}),
+  'term.create': (chatId, cwd) => codepanel.termCreate({
+    cwd: cwd || engine.workspaceFor(chatId ? chats.getChat(chatId) : null),
+    onData: (id, data, err) => send('term-data', { id, data, err: !!err }),
+    onDone: (id, info) => send('term-done', { id, ...info }),
+    onExit: (id, code) => send('term-exit', { id, code })
+  }),
+  'term.run': (id, command) => codepanel.termRun(id, command),
+  'term.kill': (id) => codepanel.termKill(id),
+  'term.list': () => codepanel.termList(),
+  'tasks.list': () => backgroundList(),
+  'tasks.kill': (pid) => backgroundKill(pid),
+  'tasks.log': (pid) => { const p = backgroundList().find((x) => x.pid === Number(pid)); if (!p) throw new Error('Proceso no encontrado'); try { return fs.readFileSync(p.log, 'utf8').slice(-20000); } catch { return ''; } },
 
   // Ventana
   'win.show': () => { win?.show(); win?.focus(); },
@@ -1048,7 +1132,7 @@ function scheduleCatalogDiscovery() {
   setInterval(check, 6 * 3600e3);
 }
 
-app.on('before-quit', () => { quitting = true; });
+app.on('before-quit', () => { quitting = true; try { codepanel.termKillAll(); } catch { } });
 app.on('will-quit', async (e) => {
   globalShortcut.unregisterAll();
   if (app._nexoCleaned) return;

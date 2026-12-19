@@ -1,5 +1,6 @@
 // Motor "Mi Chrome": controla TU Chrome (con tus sesiones) a través de la extensión de Nexo.
 // Misma interfaz que BrowserController/ChromeBrowser. `bridge` = { call(op, args), connected?() } y `launch()` abre Chrome si hace falta.
+import { toUrl, findInPage, fileInputExpr } from './browser-common.js';
 import { sleep } from './util.js';
 
 export class ExtBrowser {
@@ -22,8 +23,7 @@ export class ExtBrowser {
   async state() { const s = await this.call('state', {}); return { ...s, loading: false, canGoBack: true, canGoForward: true, visible: true }; }
 
   async navigate(url) {
-    let u = String(url || '').trim();
-    if (!/^([a-z]+:\/\/|(about|data|blob|file|chrome|view-source):)/i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? `https://duckduckgo.com/?q=${encodeURIComponent(u)}` : 'https://' + u;
+    const u = toUrl(url);
     const s = await this.call('navigate', { url: u });
     return { ...s, loading: false, visible: true };
   }
@@ -38,19 +38,11 @@ export class ExtBrowser {
     return { ...r, text: r.text.slice(from, to), from, to, total, more: from > 0 || to < total };
   }
 
-  async find(query) {
-    const q = String(query || '').trim();
-    if (!q) throw new Error('Indica text con lo que buscar');
-    const r = await this.read({ maxChars: 1e9 });
-    const low = r.text.toLowerCase(), ql = q.toLowerCase();
-    const hits = [];
-    for (let i = low.indexOf(ql); i >= 0 && hits.length < 15; i = low.indexOf(ql, i + ql.length)) hits.push(`…${r.text.slice(Math.max(0, i - 80), i + ql.length + 80).replace(/\s+/g, ' ')}… (offset ${Math.max(0, i - 200)})`);
-    const els = r.elements.split('\n').filter((l) => l.toLowerCase().includes(ql)).slice(0, 25);
-    if (!hits.length && !els.length) return `"${q}" no aparece en la página (${r.url}).`;
-    return `Resultados para "${q}" en ${r.url}:\n\n## En el texto (${hits.length})\n${hits.join('\n') || '—'}\n\n## Elementos interactivos\n${els.join('\n') || '—'}`;
-  }
+  async find(query) { return findInPage(this, query); }
 
   async hover(index) { await this.page('hover', index); await sleep(400); return this.state(); }
+
+  async upload(index, files) { await this.call('upload', { expr: fileInputExpr(index), files }); await sleep(500); return this.state(); }
 
   async click(index) {
     const pos = await this.page('prepClick', index);

@@ -2,10 +2,14 @@
 // (OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Cerebras, personalizados).
 import { load, save, encrypt, decrypt } from './store.js';
 import { uid } from './util.js';
+import { fromModelInfo, modelLimits, limitFromError, ollamaContext } from '../shared/limits.js';
+
+let onChange = () => { };
+export function onProvidersChange(fn) { onChange = fn; }
 
 export const PROVIDER_TYPES = {
   openai: { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', kind: 'openai', keyUrl: 'https://platform.openai.com/api-keys', suggested: ['gpt-5', 'gpt-5-mini', 'gpt-4.1', 'gpt-4o', 'o4-mini'] },
-  anthropic: { name: 'Anthropic (Claude)', baseUrl: 'https://api.anthropic.com', kind: 'anthropic', keyUrl: 'https://console.anthropic.com/settings/keys', suggested: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'] },
+  anthropic: { name: 'Anthropic (Claude)', baseUrl: 'https://api.anthropic.com', kind: 'anthropic', keyUrl: 'https://console.anthropic.com/settings/keys', suggested: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'] },
   gemini: { name: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', kind: 'openai', keyUrl: 'https://aistudio.google.com/apikey', suggested: ['gemini-2.5-pro', 'gemini-2.5-flash'] },
   openrouter: { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', kind: 'openai', keyUrl: 'https://openrouter.ai/keys', suggested: [] },
   groq: { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', kind: 'openai', keyUrl: 'https://console.groq.com/keys', suggested: [] },
@@ -26,7 +30,13 @@ function state() { return load('providers', { list: [] }); }
 function kindOf(p) { return p.type === 'custom' && (p.format === 'anthropic' || p.format === 'openai') ? p.format : (PROVIDER_TYPES[p.type]?.kind || 'openai'); }
 
 export function listProviders({ withKeys = false } = {}) {
-  return state().list.map((p) => ({ ...p, apiKey: withKeys ? decrypt(p.apiKey) : undefined, hasKey: !!p.apiKey, kind: kindOf(p) }));
+  const all = state().list;
+  const decorate = (p) => {
+    const ids = [...new Set([...(p.models || []).map((m) => m.id), ...(p.customModels || []), ...Object.keys(p.ctxModels || {}), ...Object.keys(p.learned || {})])];
+    const by = new Map((p.models || []).map((m) => [m.id, m]));
+    return ids.map((id) => { const l = modelLimits(p, id, all); return { ...(by.get(id) || { id, name: id }), ctx: l.ctx, ctxSource: l.src, ...(l.out ? { out: l.out } : {}) }; });
+  };
+  return all.map((p) => ({ ...p, models: decorate(p), apiKey: withKeys ? decrypt(p.apiKey) : undefined, hasKey: !!p.apiKey, kind: kindOf(p) }));
 }
 
 export function getProvider(id) {
@@ -76,17 +86,66 @@ export async function fetchModels(id) {
   if (p.kind === 'anthropic') {
     const r = await fetch(`${p.baseUrl.replace(/\/$/, '')}/v1/models?limit=100`, { headers: authHeaders(p) });
     if (!r.ok) throw new Error(`Error ${r.status}: ${(await r.text()).slice(0, 200)}`);
-    models = (await r.json()).data.map((m) => ({ id: m.id, name: m.display_name || m.id }));
+    models = (await r.json()).data.map((m) => ({ id: m.id, name: m.display_name || m.id, ...fromModelInfo(m, 'anthropic') }));
   } else {
     const r = await fetch(`${p.baseUrl.replace(/\/$/, '')}/models`, { headers: authHeaders(p) });
     if (!r.ok) throw new Error(`Error ${r.status}: ${(await r.text()).slice(0, 200)}`);
     const j = await r.json();
-    models = (j.data || j.models || []).map((m) => ({ id: (m.id || m.name || '').replace(/^models\//, ''), name: m.name && m.name !== m.id ? m.name : (m.id || '').replace(/^models\//, ''), ctx: m.context_length }));
+    models = (j.data || j.models || []).map((m) => ({ id: (m.id || m.name || '').replace(/^models\//, ''), name: m.name && m.name !== m.id ? m.name : (m.id || '').replace(/^models\//, ''), ...fromModelInfo(m) }));
     models = models.filter((m) => m.id && !/embedding|tts|whisper|dall-e|moderation|transcribe|image|audio|realtime|search-preview|davinci|babbage/i.test(m.id));
   }
+  if (p.type === 'lmstudio') { // LM Studio dice la ventana cargada en su API propia
+    const x = await fetch(p.baseUrl.replace(/\/v1\/?$/, '') + '/api/v0/models', { signal: AbortSignal.timeout(4000) }).then((r) => r.json()).catch(() => null);
+    for (const m of models) { const i = x?.data?.find((y) => y.id === m.id); const c = Number(i?.loaded_context_length || i?.max_context_length); if (c) m.ctx = c; }
+  }
   models.sort((a, b) => a.id.localeCompare(b.id));
+  if (!models.length) return models; // un servidor que responde vacío no borra la lista guardada
   upsertProvider({ id, models });
+  const st = state(); const saved = st.list.find((x) => x.id === id);
+  if (saved) {
+    saved.limitsAt = Date.now();
+    if (p.type === 'ollama') { saved.live = {}; for (const m of models) { const c = await ollamaContext(p.baseUrl, m.id); if (c) saved.live[m.id] = c; } }
+    save('providers', st, true);
+  }
   return models;
+}
+
+/** Límite efectivo del modelo que se va a usar (en Ollama se pregunta al momento). */
+export async function limitsFor(pid, id) {
+  const st = state(); const p = st.list.find((x) => x.id === pid);
+  if (!p) return { ctx: 128000, out: 0, src: 'valor por defecto' };
+  if (p.type === 'ollama') {
+    const c = await ollamaContext(p.baseUrl, id);
+    if (c && p.live?.[id] !== c) { p.live = { ...p.live, [id]: c }; save('providers', st, true); onChange(); }
+  }
+  return modelLimits(p, id, st.list);
+}
+
+/** Apunta la ventana real que delata un error del proveedor. Devuelve el número, o 0 si el error no la dice. */
+export function learnLimit(pid, id, message) {
+  const n = limitFromError(message);
+  const st = state(); const p = st.list.find((x) => x.id === pid);
+  if (!p || n < 1024) return 0;
+  p.learned = { ...p.learned, [id]: n };
+  save('providers', st, true); onChange();
+  return n;
+}
+
+/** Fija (o quita, con 0) a mano la ventana de un modelo. */
+export function setModelContext(pid, id, n) {
+  const st = state(); const p = st.list.find((x) => x.id === pid);
+  if (!p) return false;
+  p.ctxModels = { ...p.ctxModels };
+  if (n) p.ctxModels[id] = n; else { delete p.ctxModels[id]; if (p.learned) delete p.learned[id]; }
+  save('providers', st, true); onChange();
+  return true;
+}
+
+/** Vuelve a pedir /models a los proveedores cuyos límites faltan o tienen más de un día. */
+export async function refreshLimits() {
+  for (const p of state().list.filter((x) => x.enabled && Date.now() - (x.limitsAt || 0) > 864e5 && (x.apiKey || x.type === 'ollama' || x.type === 'lmstudio'))) {
+    try { await fetchModels(p.id); onChange(); } catch { }
+  }
 }
 
 export async function testProvider(id) {
@@ -371,6 +430,8 @@ async function httpError(res) {
 // historial a texto plano y mantenemos las herramientas activas. Se aprende en caliente y se
 // recuerda por id de modelo para no repetir el error en cada mensaje.
 const FLAT_TOOL_HISTORY = new Set();
+/** Máximo de tokens de salida que permite el saldo (OpenRouter 402), por modelo; caduca a los 10 min. */
+const AFFORD = new Map();
 // Modelos que rechazan imágenes (solo texto): se les quita el historial de imágenes automáticamente.
 const TEXT_ONLY_MODELS = new Set();
 const hasToolHistory = (messages) => messages.some((m) => m.role === 'tool' || m.tool_calls?.length);
@@ -380,7 +441,7 @@ const hasToolHistory = (messages) => messages.some((m) => m.role === 'tool' || m
  * Emite: text, reasoning, tool_call, usage, done
  */
 export async function* streamChat(target, { messages, tools = [], signal, temperature, maxTokens, reasoningEffort, thinkingBudget }) {
-  if (target.kind === 'anthropic') { yield* streamAnthropic(target, { messages, tools, signal, temperature, maxTokens, thinkingBudget }); return; }
+  if (target.kind === 'anthropic') { yield* streamAnthropic(target, { messages, tools, signal, temperature, maxTokens, thinkingBudget, reasoningEffort }); return; }
   let flatHist = FLAT_TOOL_HISTORY.has(target.model);
   let noVision = TEXT_ONLY_MODELS.has(target.model);
   const buildMsgs = (forceFlat) => toOpenAIMessages((flatHist || forceFlat) ? flattenToolHistory(messages) : messages, { vision: target.vision !== false && !noVision });
@@ -392,14 +453,34 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
   if (tools.length && target.tools !== false) body.tools = toolsToOpenAI(tools);
   if (temperature !== undefined && temperature !== null && !/^(o\d|gpt-5)/.test(target.model)) body.temperature = temperature;
   if (maxTokens) body[/^(o\d|gpt-5)/.test(target.model) && target.type === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = maxTokens;
-  if (['openai', 'openrouter', 'local', 'groq', 'deepseek', 'together', 'fireworks', 'cerebras', 'xai'].includes(target.type)) body.stream_options = { include_usage: true };
+  // Uso real de tokens: se pide a TODOS los servidores compatibles (si alguno lo rechaza con 400, se reintenta sin él más abajo).
+  body.stream_options = { include_usage: true };
+  if (target.type === 'openrouter') body.usage = { include: true }; // OpenRouter devuelve el coste real en usage.cost
   if (reasoningEffort && reasoningEffort !== 'auto') {
     if (target.type === 'openrouter') body.reasoning = { effort: reasoningEffort };
     else if (['openai', 'xai', 'gemini', 'groq'].includes(target.type)) body.reasoning_effort = reasoningEffort;
-    else if (target.type === 'local') body.chat_template_kwargs = { enable_thinking: reasoningEffort !== 'none', reasoning_effort: reasoningEffort };
+    else if (target.type === 'local') body.chat_template_kwargs = { enable_thinking: reasoningEffort !== 'none', reasoning_effort: reasoningEffort === 'none' ? 'off' : reasoningEffort }; // algunas plantillas (Qwen 3.5) solo admiten off/low/high/xhigh
   }
   const url = `${target.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const affKey = `${target.baseUrl}|${target.model}`;
+  const aff = AFFORD.get(affKey);
+  if (aff && Date.now() - aff.t < 10 * 60e3) { const k = body.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens'; body[k] = Math.min(body[k] || aff.max, aff.max); }
   let res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
+  // OpenRouter con poco saldo: «You requested up to 65535 tokens, but can only afford 40144» → pedir lo que alcanza
+  // (o «maximum cost exceeds your available credits»): se reintenta con menos tokens de salida, hasta 3 veces
+  for (let i = 0; i < 3 && !res.ok && res.status === 402; i++) {
+    const txt = await res.clone().text().catch(() => '');
+    if (!/max_tokens|afford|maximum cost/i.test(txt)) break;
+    const key = body.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+    const afford = Number(/can only afford (\d+)/i.exec(txt)?.[1] || 0);
+    const cur = body[key] || 65536;
+    const next = afford ? Math.floor(afford * 0.5) : Math.floor(cur / 4);
+    if (next < 512) break;
+    body[key] = Math.min(next, cur - 1);
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
+    if (res.ok) AFFORD.set(affKey, { max: body[key], t: Date.now() });
+    if (res.ok) yield { type: 'notice', text: `Saldo bajo en ${target.type === 'openrouter' ? 'OpenRouter' : 'el proveedor'}: limité la respuesta a ${body[key].toLocaleString('es-ES')} tokens de salida. Recarga saldo para respuestas largas.` };
+  }
   if (!res.ok && res.status === 400 && body.stream_options) {
     delete body.stream_options;
     res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
@@ -460,8 +541,15 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
     if (data === '[DONE]') break;
     let j; try { j = JSON.parse(data); } catch { continue; }
     if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-    if (j.usage) usage = { input: j.usage.prompt_tokens, output: j.usage.completion_tokens };
-    if (j.timings) usage = { ...(usage || {}), tps: j.timings.predicted_per_second, promptTps: j.timings.prompt_per_second };
+    if (j.usage) usage = { ...(usage || {}), ...openAIUsage(j.usage) };
+    if (j.timings) {
+      // llama.cpp: prompt_n = tokens procesados ahora, cache_n = tokens reutilizados de la caché KV (también ocupan contexto)
+      const tm = j.timings;
+      usage = { ...(usage || {}), tps: tm.predicted_per_second, promptTps: tm.prompt_per_second };
+      if (!usage.input && (tm.prompt_n || tm.cache_n)) usage.input = (tm.prompt_n || 0) + (tm.cache_n || 0);
+      if (tm.cache_n && !usage.cacheRead) usage.cacheRead = tm.cache_n;
+      if (!usage.output && tm.predicted_n) usage.output = tm.predicted_n;
+    }
     const ch = j.choices?.[0];
     if (!ch) continue;
     const d = ch.delta || {};
@@ -493,8 +581,25 @@ export async function* streamChat(target, { messages, tools = [], signal, temper
     else if (fromMarkup.length) { for (const c of fromMarkup) yield { type: 'tool_call', id: uid('call_'), name: c.name, arguments: c.arguments, raw: JSON.stringify(c.arguments), fromText: true }; }
     else for (const c of parseTextToolCalls(textBuf, toolNames)) yield { type: 'tool_call', id: uid('call_'), name: c.name, arguments: c.arguments, raw: JSON.stringify(c.arguments), fromText: true };
   }
-  if (usage) yield { type: 'usage', ...usage };
+  // Sin datos de uso del servidor: se estima (≈4 caracteres por token) y se marca como estimado para no mostrarlo como real.
+  if (!usage || (!usage.input && !usage.output)) {
+    const inChars = JSON.stringify(body.messages || []).length + (body.tools ? JSON.stringify(body.tools).length : 0);
+    const outChars = textBuf.length + [...calls.values()].reduce((n, c) => n + c.args.length + c.name.length, 0);
+    usage = { ...(usage || {}), input: Math.round(inChars / 4), output: Math.max(1, Math.round(outChars / 4)), estimated: true };
+  }
+  yield { type: 'usage', ...usage };
   yield { type: 'done', stop: finish };
+}
+
+/** Uso de una respuesta compatible OpenAI: prompt (incluye lo cacheado), salida, caché, razonamiento y coste si lo da el proveedor. */
+function openAIUsage(u) {
+  const out = { input: u.prompt_tokens ?? u.input_tokens ?? 0, output: u.completion_tokens ?? u.output_tokens ?? 0 };
+  const cached = u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.input_tokens_details?.cached_tokens;
+  if (cached) out.cacheRead = cached;
+  const reasoning = u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens;
+  if (reasoning) out.reasoning = reasoning;
+  if (typeof u.cost === 'number') out.cost = u.cost; // OpenRouter: coste real en dólares
+  return out;
 }
 
 /**
@@ -591,22 +696,95 @@ function flattenToolHistory(messages) {
   });
 }
 
-async function* streamAnthropic(target, { messages, tools, signal, temperature, maxTokens, thinkingBudget }) {
+/** Generación de un modelo Claude (claude-opus-5-5 → 5.5, claude-sonnet-4-5-20250929 → 4.5); 0 si no se reconoce. */
+export function claudeGen(model) {
+  const m = /claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2})(?!\d))?/.exec(String(model || ''));
+  return m ? Number(m[1]) + (m[2] ? Number(m[2]) / 10 : 0) : 0;
+}
+
+// Tarifas de la API de Anthropic ($ por millón de tokens: entrada, salida, lectura de caché). Escritura de caché = 1,25 × entrada.
+const CLAUDE_PRICES = [
+  [/fable-5-2|mythos-5-2/, 8, 40, 0.2], [/fable-5(-1)?\b|mythos-5(-1)?\b/, 10, 50], [/opus-5-5/, 4, 20, 0.2], [/opus-5\b/, 5, 25],
+  [/opus-4-(5|6|7|8)/, 5, 25], [/opus-4(-1)?\b/, 15, 75], [/sonnet-5-5/, 2, 10, 0.1], [/sonnet-5\b/, 2, 10], [/sonnet-4-6/, 3, 15],
+  [/sonnet-4/, 3, 15], [/haiku-5-5/, 0.1, 0.5], [/haiku-4-5/, 1, 5], [/haiku-3-5/, 0.8, 4]
+];
+export function claudeCost(model, u) {
+  const p = CLAUDE_PRICES.find(([re]) => re.test(String(model || '')));
+  if (!p) return undefined;
+  const [, inp, out, cr = inp * 0.1] = p;
+  const fresh = Math.max(0, (u.input || 0) - (u.cacheRead || 0) - (u.cacheWrite || 0));
+  return (fresh * inp + (u.cacheWrite || 0) * inp * 1.25 + (u.cacheRead || 0) * cr + (u.output || 0) * out) / 1e6;
+}
+
+/** Marca de caché en el último bloque de un mensaje de Anthropic (convierte el texto plano en bloque si hace falta). */
+function withCacheMark(msg) {
+  if (!msg) return msg;
+  const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : [...(msg.content || [])];
+  for (let i = content.length - 1; i >= 0; i--) {
+    const b = content[i];
+    if (b && !['thinking', 'redacted_thinking'].includes(b.type) && !(b.type === 'text' && !b.text)) { content[i] = { ...b, cache_control: { type: 'ephemeral' } }; return { ...msg, content }; }
+  }
+  return msg;
+}
+
+async function* streamAnthropic(target, { messages, tools, signal, temperature, maxTokens, thinkingBudget, reasoningEffort }) {
   const { system, messages: msgs } = toAnthropic(messages);
-  const body = { model: target.model, max_tokens: maxTokens || 16000, messages: msgs, stream: true };
-  if (system) body.system = system;
+  const gen = claudeGen(target.model);
+  const modern = gen >= 4.6; // thinking adaptativo + effort; budget_tokens da error 400 en los modelos 5.x
+  const firstParty = /api\.anthropic\.com/.test(target.baseUrl || '');
+  const body = { model: target.model, max_tokens: maxTokens || Math.min(modern ? 64000 : 16000, target.maxOut || Infinity), messages: msgs, stream: true };
+  // Caché de prompt: herramientas, sistema y último mensaje. Lo repetido entre pasos se cobra a ~10 % y responde antes.
+  let cache = target.cache !== false;
+  if (system) body.system = cache ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] : system;
   if (tools.length) body.tools = tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }));
-  if (thinkingBudget) { body.thinking = { type: 'enabled', budget_tokens: thinkingBudget }; body.max_tokens = Math.max(body.max_tokens, thinkingBudget + 4000); }
+  if (cache) {
+    if (body.tools?.length) body.tools[body.tools.length - 1] = { ...body.tools[body.tools.length - 1], cache_control: { type: 'ephemeral' } };
+    if (body.messages.length) body.messages[body.messages.length - 1] = withCacheMark(body.messages[body.messages.length - 1]);
+  }
+  const effort = reasoningEffort && !['auto', 'none'].includes(reasoningEffort) ? reasoningEffort : null;
+  if (modern) {
+    // Thinking adaptativo: Claude decide cuánto pensar; el esfuerzo controla la profundidad. «Sin pensar» = esfuerzo bajo
+    // (Opus 5.5 y Sonnet 5.5 rechazan desactivar el thinking). Sin temperature: los modelos 4.7+ la rechazan.
+    body.thinking = gen >= 4.7 ? { type: 'adaptive', display: 'summarized' } : { type: 'adaptive' };
+    const eff = reasoningEffort === 'none' ? 'low' : effort;
+    if (eff) body.output_config = { effort: eff };
+    if (gen < 4.7 && temperature !== undefined && temperature !== null && !eff) body.temperature = Math.min(1, temperature);
+  } else if (thinkingBudget) { body.thinking = { type: 'enabled', budget_tokens: thinkingBudget }; body.max_tokens = Math.max(body.max_tokens, thinkingBudget + 4000); }
   else if (temperature !== undefined && temperature !== null) body.temperature = Math.min(1, temperature);
-  const res = await fetch(`${target.baseUrl.replace(/\/$/, '')}/v1/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target) }, body: JSON.stringify(body), signal });
+  // Respaldo en el servidor si un clasificador de seguridad rechaza la petición (modelos 5.x en la API de Anthropic).
+  const betas = [];
+  if (firstParty && gen >= 5) { betas.push('server-side-fallback-2026-07-01'); body.fallbacks = 'default'; }
+  const url = `${target.baseUrl.replace(/\/$/, '')}/v1/messages`;
+  const post = () => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders(target), ...(betas.length ? { 'anthropic-beta': betas.join(',') } : {}) }, body: JSON.stringify(body), signal });
+  let res = await post();
+  // Pasarelas o versiones que no admiten algún campo: se quita y se reintenta una vez.
+  if (!res.ok && res.status === 400) {
+    const txt = await res.clone().text().catch(() => '');
+    let changed = false;
+    if (/fallback/i.test(txt) && body.fallbacks) { delete body.fallbacks; betas.length = 0; changed = true; }
+    if (/cache_control/i.test(txt)) { cache = false; body.system = system; if (body.tools) body.tools = body.tools.map(({ cache_control, ...t }) => t); body.messages = toAnthropic(messages).messages; changed = true; }
+    if (/output_config|effort/i.test(txt) && body.output_config) { delete body.output_config; changed = true; }
+    if (/display/i.test(txt) && body.thinking?.display) { delete body.thinking.display; changed = true; }
+    if (/temperature/i.test(txt) && body.temperature !== undefined) { delete body.temperature; changed = true; }
+    if (changed) res = await post();
+  }
   if (!res.ok) throw await httpError(res);
   const blocks = [];
-  let usage = { input: 0, output: 0 }, stop = null;
+  let usage = { input: 0, output: 0 }, stop = null, stopDetails = null, servedModel = null;
+  const takeUsage = (u) => {
+    if (!u) return;
+    if (u.input_tokens != null) usage.fresh = u.input_tokens;
+    if (u.cache_read_input_tokens != null) usage.cacheRead = u.cache_read_input_tokens;
+    if (u.cache_creation_input_tokens != null) usage.cacheWrite = u.cache_creation_input_tokens;
+    if (u.output_tokens != null) usage.output = u.output_tokens;
+    // input = TODO el prompt (lo nuevo + lo leído de caché + lo escrito en caché): es lo que ocupa el contexto
+    usage.input = (usage.fresh || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
+  };
   for await (const line of sseLines(res, signal)) {
     if (!line.startsWith('data:')) continue;
     let j; try { j = JSON.parse(line.slice(5).trim()); } catch { continue; }
     switch (j.type) {
-      case 'message_start': usage.input = j.message?.usage?.input_tokens || 0; break;
+      case 'message_start': takeUsage(j.message?.usage); servedModel = j.message?.model || null; break;
       case 'content_block_start': blocks[j.index] = { ...j.content_block, _json: '', _thinking: '', _sig: '' }; break;
       case 'content_block_delta': {
         const b = blocks[j.index];
@@ -623,11 +801,16 @@ async function* streamAnthropic(target, { messages, tools, signal, temperature, 
         if (b?.type === 'redacted_thinking') yield { type: 'thinking_block', block: { type: 'redacted_thinking', data: b.data } };
         break;
       }
-      case 'message_delta': if (j.usage) usage.output = j.usage.output_tokens; if (j.delta?.stop_reason) stop = j.delta.stop_reason; break;
+      case 'message_delta': takeUsage(j.usage); if (j.delta?.stop_reason) stop = j.delta.stop_reason; if (j.delta?.stop_details) stopDetails = j.delta.stop_details; break;
       case 'error': throw new Error(j.error?.message || 'Error de Anthropic');
     }
   }
-  yield { type: 'usage', ...usage };
+  if (stop === 'refusal') yield { type: 'notice', text: `Claude rechazó continuar esta petición${stopDetails?.category ? ` (categoría: ${stopDetails.category})` : ''}. Reformula la petición o usa otro modelo.` };
+  if (stop === 'max_tokens') yield { type: 'notice', text: 'La respuesta llegó al máximo de tokens de salida y se cortó.' };
+  if (servedModel && servedModel !== target.model && !String(servedModel).startsWith(target.model)) yield { type: 'notice', text: `Respondió ${servedModel} (respaldo automático de Anthropic).` };
+  const { fresh, ...u } = usage;
+  const cost = firstParty ? claudeCost(servedModel || target.model, u) : undefined;
+  yield { type: 'usage', ...u, ...(cost !== undefined ? { cost, costFromPrice: true } : {}) };
   yield { type: 'done', stop };
 }
 

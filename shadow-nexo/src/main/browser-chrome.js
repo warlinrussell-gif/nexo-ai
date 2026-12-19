@@ -1,9 +1,10 @@
 // Motor "Chrome real": controla el Chrome instalado (perfil propio y persistente) por CDP con puppeteer-core.
 // Misma interfaz que BrowserController (browser.js), solo navegación, lectura y clics.
+import { toUrl, findInPage, fileInputExpr } from './browser-common.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sleep } from './util.js';
-import { READ_SCRIPT } from './browser-read-script.js';
+import { READ_SCRIPT, scrollScript } from './browser-read-script.js';
 
 const CANDIDATES = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Google/Chrome/Application/chrome.exe'),
@@ -58,8 +59,7 @@ export class ChromeBrowser {
   }
 
   async navigate(url) {
-    let u = String(url || '').trim();
-    if (!/^([a-z]+:\/\/|(about|data|blob|file|chrome|view-source):)/i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? `https://duckduckgo.com/?q=${encodeURIComponent(u)}` : 'https://' + u;
+    const u = toUrl(url);
     const p = await this.ensure();
     await p.goto(u, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch((e) => { if (!/ERR_ABORTED|Timeout/.test(e.message)) throw e; });
     await this.waitIdle();
@@ -76,17 +76,7 @@ export class ChromeBrowser {
     return { ...r, text: r.text.slice(from, to), from, to, total, more: from > 0 || to < total };
   }
 
-  async find(query) {
-    const q = String(query || '').trim();
-    if (!q) throw new Error('Indica text con lo que buscar');
-    const r = await this.read({ maxChars: 1e9 });
-    const low = r.text.toLowerCase(), ql = q.toLowerCase();
-    const hits = [];
-    for (let i = low.indexOf(ql); i >= 0 && hits.length < 15; i = low.indexOf(ql, i + ql.length)) hits.push(`…${r.text.slice(Math.max(0, i - 80), i + ql.length + 80).replace(/\s+/g, ' ')}… (offset ${Math.max(0, i - 200)})`);
-    const els = r.elements.split('\n').filter((l) => l.toLowerCase().includes(ql)).slice(0, 25);
-    if (!hits.length && !els.length) return `"${q}" no aparece en la página (${r.url}).`;
-    return `Resultados para "${q}" en ${r.url}:\n\n## En el texto (${hits.length})\n${hits.join('\n') || '—'}\n\n## Elementos interactivos\n${els.join('\n') || '—'}`;
-  }
+  async find(query) { return findInPage(this, query); }
 
   async center(index) {
     const p = await this.ensure();
@@ -97,6 +87,14 @@ export class ChromeBrowser {
   }
 
   async hover(index) { const p = await this.ensure(); const { x, y } = await this.center(index); await p.mouse.move(x, y, { steps: 5 }); await sleep(400); return this.state(); }
+
+  async upload(index, files) {
+    const p = await this.ensure();
+    const h = await p.evaluateHandle(fileInputExpr(index)); const el = h.asElement();
+    if (!el) throw new Error('No hay ningún selector de archivos en la página. Pulsa antes el botón de subir/añadir imagen y repite.');
+    await el.uploadFile(...files); await sleep(500);
+    return this.state();
+  }
 
   async click(index) {
     const p = await this.ensure();
@@ -179,7 +177,7 @@ export class ChromeBrowser {
 
   async scroll(direction = 'down', amount = 1) {
     const p = await this.ensure();
-    await p.evaluate((d) => window.scrollBy({ top: d * innerHeight * 0.85, behavior: 'instant' }), (direction === 'up' ? -1 : 1) * Math.round(amount));
+    await p.evaluate(scrollScript(direction, amount));
     await sleep(300);
     return this.state();
   }

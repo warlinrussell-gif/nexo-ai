@@ -240,10 +240,18 @@ export function recommendContext(meta, budget, opts = {}) {
     // El contexto extra casi no cuesta capas en GPU (la caché va sobre todo a RAM): subir hasta 32k mientras se conserve ≥80 % de las capas.
     // Solo se sube por encima de 16k si cabe ENTERO en GPU (si no, la velocidad cae mucho: 44 → 17 tok/s en el 14B).
     const good = usable.filter((x) => x.ctx >= 16384 && x.ctx <= 32768 && x.q8_0.fits && x.q8_0.mode === 'gpu').pop();
-    // (Probado 2026-11-24: subir un MoE a 32k en una GPU de 12 GB desbordó la VRAM y el primer bloque no terminó en 4 min. Se queda en 16k.)
-    const o = good || base;
+    // Con el margen de VRAM para MoE, subir el contexto solo pasa unos pocos expertos más a la RAM (medido 2026-12-08
+    // en 12 GB: dos 35B-A3B a 65536 cargan bien, 47 y 30 tok/s). Se toma el mayor hasta 64k (MoE) o 32k (por capas)
+    // que quepa dejando RAM libre y sin perder mucha velocidad estimada ni capas en GPU respecto a 16k.
+    const roomy = usable.filter((x) => {
+      const q = x.q8_0;
+      const max = q.mode === 'moe' ? 65536 : q.mode === 'partial' ? 32768 : 0;
+      return x.ctx <= max && q.fits && q.mode === baseP.mode && q.cpuBytes <= budget.ram * 0.95
+        && q.tps >= baseP.tps * 0.75 && q.gpuLayers >= baseP.gpuLayers * 0.9;
+    }).pop();
+    const o = good && (!roomy || good.ctx >= roomy.ctx) ? good : roomy || base;
     const p = o.q8_0.fits ? o.q8_0 : o.f16;
-    pick = { ctx: o.ctx, kvType: p === o.q8_0 ? 'q8_0' : 'f16', plan: p, reason: p.fits ? `El modelo no cabe entero en tu GPU; con ${o.ctx.toLocaleString('es-ES')} tokens se reparte GPU+RAM (${p.gpuLayers}/${p.totalLayers} capas en GPU). Las herramientas y el prompt ocupan ~8k tokens, por eso se usa un contexto amplio (hasta 32k, casi sin coste en velocidad).` : 'El modelo no cabe en la memoria disponible ni con contexto reducido. Usa una cuantización más pequeña.' };
+    pick = { ctx: o.ctx, kvType: p === o.q8_0 ? 'q8_0' : 'f16', plan: p, reason: p.fits ? `El modelo no cabe entero en tu GPU; se reparte entre GPU y RAM y, según tu memoria libre, usa ${o.ctx.toLocaleString('es-ES')} tokens de contexto.` : 'El modelo no cabe en la memoria disponible ni con contexto reducido. Usa una cuantización más pequeña.' };
   }
   return { ...pick, cap, train, options };
 }

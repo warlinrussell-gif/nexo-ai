@@ -13,7 +13,19 @@ function indexFile() { return dir('chats', 'index.json'); }
 function chatFile(id) { return dir('chats', `${id}.json`); }
 
 function getIndex() {
-  if (!index) index = readJSON(indexFile(), []);
+  if (!index) {
+    index = readJSON(indexFile(), []);
+    // 1.18.1: la barra lateral agrupa por carpeta (ws) y anida las continuaciones (parent). El índice antiguo
+    // no tenía esos campos: se completan una sola vez leyendo cada chat (sin tocar los archivos de los chats).
+    let changed = false;
+    for (let i = 0; i < index.length; i++) {
+      if (index[i].ws !== undefined) continue;
+      const c = readJSON(chatFile(index[i].id), null);
+      index[i] = c ? { ...index[i], ...meta(c), updatedAt: index[i].updatedAt } : { ...index[i], ws: '' };
+      changed = true;
+    }
+    if (changed) { try { saveIndex(); } catch (e) { console.error('index ws', e); } }
+  }
   return index;
 }
 function saveIndex() { writeJSONAtomic(indexFile(), getIndex()); }
@@ -55,6 +67,9 @@ function meta(c) {
   if (c.botId) m.botId = c.botId;
   if (c.botIds?.length) m.botIds = c.botIds;
   if (c.channelId) { m.channelId = c.channelId; m.channelUser = c.channelUser; }
+  m.ws = c.workspace || '';
+  const parent = c.parentId || c.summary?.from || '';
+  if (parent && parent !== c.id) m.parent = parent;
   return m;
 }
 

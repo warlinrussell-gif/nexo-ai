@@ -1,11 +1,12 @@
 // Navegador integrado controlable por los agentes (y por el usuario) — panel lateral con WebContentsView.
+import { toUrl, findInPage, fileInputExpr } from './browser-common.js';
 import { WebContentsView } from 'electron';
 import { EventEmitter } from 'node:events';
 import { truncate, sleep } from './util.js';
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${(process.versions.chrome || '140').split('.')[0]}.0.0.0 Safari/537.36`;
 
-import { READ_SCRIPT } from './browser-read-script.js';
+import { READ_SCRIPT, scrollScript } from './browser-read-script.js';
 export { READ_SCRIPT };
 
 class BrowserController extends EventEmitter {
@@ -43,6 +44,7 @@ class BrowserController extends EventEmitter {
   emitState() { this.emit('state', this.state()); }
 
   show(bounds) {
+    bounds = bounds && Number.isFinite(bounds.x) ? bounds : (this.bounds || { x: 0, y: 0, width: 800, height: 600 });
     this.bounds = bounds; this.visible = true;
     const v = this.ensure();
     if (this.win && !this.win.contentView.children.includes(v)) this.win.contentView.addChildView(v);
@@ -57,8 +59,7 @@ class BrowserController extends EventEmitter {
   }
 
   async navigate(url) {
-    let u = String(url || '').trim();
-    if (!/^[a-z]+:\/\//i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? `https://duckduckgo.com/?q=${encodeURIComponent(u)}` : 'https://' + u;
+    const u = toUrl(url);
     const wc = this.ensure().webContents;
     this.emit('request-open');
     try { await Promise.race([wc.loadURL(u), sleep(30000)]); } catch (e) { if (!/ERR_ABORTED/.test(e.message)) throw e; }
@@ -83,18 +84,7 @@ class BrowserController extends EventEmitter {
     return { ...r, text: r.text.slice(from, to), from, to, total, more: from > 0 || to < total };
   }
 
-  /** Busca un texto en la página: fragmentos donde aparece y elementos interactivos que lo contienen. */
-  async find(query) {
-    const q = String(query || '').trim();
-    if (!q) throw new Error('Indica text con lo que buscar');
-    const r = await this.read({ maxChars: 1e9 });
-    const low = r.text.toLowerCase(), ql = q.toLowerCase();
-    const hits = [];
-    for (let i = low.indexOf(ql); i >= 0 && hits.length < 15; i = low.indexOf(ql, i + ql.length)) hits.push(`…${r.text.slice(Math.max(0, i - 80), i + ql.length + 80).replace(/\s+/g, ' ')}… (offset ${Math.max(0, i - 200)})`);
-    const els = r.elements.split('\n').filter((l) => l.toLowerCase().includes(ql)).slice(0, 25);
-    if (!hits.length && !els.length) return `"${q}" no aparece en la página (${r.url}).`;
-    return `Resultados para "${q}" en ${r.url}:\n\n## En el texto (${hits.length})\n${hits.join('\n') || '—'}\n\n## Elementos interactivos\n${els.join('\n') || '—'}`;
-  }
+  async find(query) { return findInPage(this, query); }
 
   async hover(index) {
     const wc = this.ensure().webContents;
@@ -172,6 +162,18 @@ class BrowserController extends EventEmitter {
     return this.logs.length ? `Consola (${this.logs.length} mensajes, los más recientes al final):\n${this.logs.slice(-80).join('\n')}` : 'La consola está vacía.';
   }
 
+  async upload(index, files) {
+    const wc = this.ensure().webContents; const d = wc.debugger; let mine = false;
+    if (!d.isAttached()) { d.attach('1.3'); mine = true; }
+    try {
+      const r = await d.sendCommand('Runtime.evaluate', { expression: fileInputExpr(index) });
+      if (!r?.result?.objectId) throw new Error('No hay ningún selector de archivos en la página. Pulsa antes el botón de subir/añadir imagen y repite.');
+      await d.sendCommand('DOM.setFileInputFiles', { files, objectId: r.result.objectId });
+    } finally { if (mine) try { d.detach(); } catch { } }
+    await sleep(500);
+    return this.state();
+  }
+
   async click(index) {
     const wc = this.ensure().webContents;
     const { x, y } = await this.elementCenter(index);
@@ -206,8 +208,7 @@ class BrowserController extends EventEmitter {
 
   async scroll(direction = 'down', amount = 1) {
     const wc = this.ensure().webContents;
-    const dy = (direction === 'up' ? -1 : 1) * Math.round(amount) ;
-    await wc.executeJavaScript(`window.scrollBy({ top: ${dy} * innerHeight * 0.85, behavior: 'instant' })`, true);
+    await wc.executeJavaScript(scrollScript(direction, amount), true);
     await sleep(300);
     return this.state();
   }
@@ -261,7 +262,7 @@ async function getRemote() {
   }
   return remote;
 }
-const ROUTED = new Set(['navigate', 'read', 'find', 'hover', 'fill', 'select', 'wait', 'consoleLog', 'click', 'type', 'press', 'scroll', 'back', 'forward', 'screenshot', 'evaluate']);
+const ROUTED = new Set(['navigate', 'read', 'find', 'hover', 'fill', 'select', 'wait', 'consoleLog', 'click', 'type', 'press', 'scroll', 'back', 'forward', 'screenshot', 'evaluate', 'upload']);
 
 export const browser = new Proxy(embedded, {
   get(target, prop) {

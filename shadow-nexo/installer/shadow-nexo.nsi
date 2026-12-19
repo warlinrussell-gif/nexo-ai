@@ -1,58 +1,51 @@
+; Shadow Nexo - instalador (NSIS). makensis -DVERSION=x -DSRC=<carpeta> -DOUTFILE=<exe> shadow-nexo.nsi
 Unicode true
 SetCompressor /SOLID lzma
+RequestExecutionLevel user
 !include "MUI2.nsh"
-
-!define APPNAME "Shadow Nexo"
-!define EXE "ShadowNexo.exe"
-
-Name "${APPNAME} ${VERSION}"
+Name "Shadow Nexo ${VERSION}"
 OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\Shadow Nexo"
-InstallDirRegKey HKCU "Software\ShadowNexo" "InstallDir"
-RequestExecutionLevel user
-BrandingText "${APPNAME} ${VERSION}"
-Icon "${ICON}"
-UninstallIcon "${ICON}"
-
-!define MUI_ICON "${ICON}"
-!define MUI_UNICON "${ICON}"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
+InstallDirRegKey HKCU "Software\ShadowNexo" "Dir"
+!define MUI_ABORTWARNING
+!define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\ShadowNexo.exe"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Spanish"
 
-Section "Install"
+Section
   SetOutPath "$INSTDIR"
   File /r "${SRC}\*.*"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateDirectory "$SMPROGRAMS\${APPNAME}"
-  CreateShortcut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${EXE}"
-  CreateShortcut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${EXE}"
-  WriteRegStr HKCU "Software\ShadowNexo" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo" "DisplayName" "${APPNAME}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo" "UninstallString" "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo" "DisplayIcon" "$INSTDIR\${EXE}"
+  WriteUninstaller "$INSTDIR\Desinstalar.exe"
+  CreateShortcut "$DESKTOP\Shadow Nexo.lnk" "$INSTDIR\ShadowNexo.exe"
+  CreateShortcut "$SMPROGRAMS\Shadow Nexo.lnk" "$INSTDIR\ShadowNexo.exe"
+  WriteRegStr HKCU "Software\ShadowNexo" "Dir" "$INSTDIR"
+  WriteRegStr HKCU "${UNKEY}" "DisplayName" "Shadow Nexo"
+  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNKEY}" "DisplayIcon" "$INSTDIR\ShadowNexo.exe"
+  WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Desinstalar.exe"'
 SectionEnd
 
+; No se borran NexoData ni userdata: son del usuario.
 Section "Uninstall"
-  Delete "$DESKTOP\${APPNAME}.lnk"
-  RMDir /r "$SMPROGRAMS\${APPNAME}"
-  ; conserva NexoData y userdata (chats, modelos, claves)
+  RMDir /r "$INSTDIR\resources"
+  RMDir /r "$INSTDIR\locales"
   Delete "$INSTDIR\*.exe"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\*.pak"
   Delete "$INSTDIR\*.bin"
   Delete "$INSTDIR\*.dat"
   Delete "$INSTDIR\*.json"
-  Delete "$INSTDIR\*.txt"
-  Delete "$INSTDIR\*.html"
-  RMDir /r "$INSTDIR\locales"
-  RMDir /r "$INSTDIR\resources"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShadowNexo"
+  Delete "$INSTDIR\LICENSE.electron.txt"
+  Delete "$INSTDIR\LICENSES.chromium.html"
+  RMDir "$INSTDIR"
+  Delete "$DESKTOP\Shadow Nexo.lnk"
+  Delete "$SMPROGRAMS\Shadow Nexo.lnk"
+  DeleteRegKey HKCU "${UNKEY}"
   DeleteRegKey HKCU "Software\ShadowNexo"
 SectionEnd

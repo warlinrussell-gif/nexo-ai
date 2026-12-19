@@ -1,0 +1,137 @@
+/* Shadow Nexo · aspecto del chat parecido a la app de escritorio de Claude (pestaña Code).
+ * Solo forma y densidad: los colores, el acento y los fondos siguen saliendo de las variables de la piel (nexo-skin.css). */
+
+/* ---------- panel de voz: oculto en el chat mientras la voz está parada (sigue en la vista «Voz» y con el botón Voz) ---------- */
+body:not(.nxl-voice) .chat-main>.nx-banner.idle{display:none!important}
+
+/* ---------- columna de lectura ---------- */
+.chat-main .messages .msg-wrap{max-width:780px}
+.chat-main .msg.assistant .content{font-size:var(--fs,14.5px);line-height:1.65}
+.chat-main .msg.assistant .md>p{margin:.45em 0}
+.chat-main .msg-who{opacity:.75;font-size:12px}
+.chat-main .msg-actions{opacity:0;transition:opacity .15s}
+.chat-main .msg:hover .msg-actions,.chat-main .msg.last .msg-actions{opacity:1}
+
+/* burbuja del usuario: redonda, sin borde, a la derecha */
+.chat-main .msg.user .bubble{border-radius:18px;padding:9px 15px;max-width:min(78%,620px);box-shadow:none}
+
+/* ---------- llamadas a herramientas: una fila fina (icono · nombre · resumen · tiempo), se despliega al pulsar ---------- */
+.chat-main .tool{border:0!important;background:none!important;border-radius:8px;margin:0;overflow:visible}
+.chat-main .tool-head{padding:3px 8px;gap:8px;min-height:28px;border-radius:8px;font-size:13px;color:var(--muted)}
+.chat-main .tool-head:hover{background:var(--hover);color:var(--text)}
+.chat-main .tool-head .tool-icon{width:18px;height:18px;border-radius:5px;background:none;color:var(--muted)}
+.chat-main .tool-head .tool-icon svg{width:15px;height:15px}
+.chat-main .tool-head .tool-name{font-size:13px;font-weight:500;color:var(--text-2)}
+.chat-main .tool-head .tool-sum{font-size:12px;color:var(--faint)}
+.chat-main .tool-head .tiny{font-size:11px;opacity:.75}
+.chat-main .tool.open>.tool-head{color:var(--text)}
+.chat-main .tool-body{margin:2px 0 8px 17px;padding:8px 0 8px 14px;border-left:2px solid var(--border-strong);gap:6px}
+.chat-main .tool-body pre{max-height:320px;overflow:auto;margin:0;padding:8px 10px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);font-size:12px}
+.chat-main .tool-body .lbl{font-size:10.5px;letter-spacing:.5px}
+.chat-main .tool.error .tool-name{color:var(--red,#e05d4f)}
+/* esperando aprobación: tarjeta en línea con borde ámbar */
+.chat-main .tool.awaiting{border:1px solid color-mix(in oklab,var(--amber,#f59e0b) 55%,transparent)!important;background:var(--surface)!important;border-radius:12px;margin:6px 0;padding:4px}
+.chat-main .tool.awaiting .tool-head{background:none}
+
+/* ---------- razonamiento: línea discreta y plegada ---------- */
+.chat-main details.think{border:0!important;background:none!important;margin:0 0 2px;border-radius:8px}
+.chat-main details.think>summary{padding:3px 8px;min-height:26px;gap:6px;font-size:12.5px;color:var(--faint);border-radius:8px}
+.chat-main details.think>summary:hover{background:var(--hover);color:var(--muted)}
+.chat-main details.think>.think-body{margin:2px 0 8px 17px;padding:4px 0 4px 14px;border-left:2px solid var(--border);color:var(--muted);font-size:13px;line-height:1.55;max-height:360px;overflow:auto}
+
+/* ---------- grupo de pasos («proceso») y avisos ---------- */
+.chat-main .proc-toggle{font-size:12.5px;color:var(--faint);border:0;background:none;padding:3px 8px;border-radius:8px}
+.chat-main .proc-toggle:hover{background:var(--hover);color:var(--muted)}
+.chat-main .notice{font-size:12.5px}
+.chat-main .plan-box{border-radius:12px}
+
+/* ---------- franja de ruta encima del cuadro de texto: más discreta ---------- */
+.chat-main .nx-route{opacity:.72;transform-origin:left center;font-size:11.5px;min-height:0}
+.chat-main .nx-route:hover{opacity:1}
+
+/* ---------- cuadro de texto ---------- */
+.chat-main .composer-wrap{max-width:820px;margin-left:auto;margin-right:auto;width:100%}
+.chat-main .composer{border-radius:20px}
+.chat-main .composer-foot{opacity:.6;font-size:11px}
+
+/* ---------- barra superior del chat: más ligera ---------- */
+.nx-chatbar{gap:6px}
+.nx-chatbar .cons .con{width:24px;height:24px}
+
+/* ---------- aprobación de herramientas: tarjeta acoplada sobre el cuadro de texto (no tapa el chat) ---------- */
+.backdrop:has(>.modal .risk){background:transparent!important;backdrop-filter:none!important;pointer-events:none;align-items:flex-end!important;justify-content:center!important;
+  padding:0 0 132px 274px!important;animation:none}
+body.nxc-open .backdrop:has(>.modal .risk){padding-right:min(var(--nxc-w,460px),58vw)!important}
+.backdrop:has(>.modal .risk)>.modal{pointer-events:auto;width:min(760px,calc(100% - 48px))!important;max-height:52vh;border-radius:16px;
+  border:1px solid color-mix(in oklab,var(--amber,#f59e0b) 50%,var(--border-strong));box-shadow:0 18px 60px #0009;animation:nxl-up .16s ease-out}
+.backdrop:has(>.modal .risk) .modal-head{padding-top:12px;padding-bottom:6px}
+.backdrop:has(>.modal .risk) .modal-head h2{font-size:15px}
+.backdrop:has(>.modal .risk) .modal-body{max-height:30vh;overflow:auto;padding-top:4px;padding-bottom:6px}
+.backdrop:has(>.modal .risk) .modal-foot{padding-top:8px;padding-bottom:10px}
+@keyframes nxl-up{from{transform:translateY(10px);opacity:0}}
+body:has(.side.mini) .backdrop:has(>.modal .risk),body:has(.app.no-side) .backdrop:has(>.modal .risk){padding-left:76px!important}
+
+/* ---------- panel de voz (NAVY): que crezca con su contenido y nada se monte encima ----------
+ * Antes: altura fija de 170 px; la columna de ajustes (con «Modelo de NAVY», añadido después) mide ~200 px y quedaba
+ * cortada arriba y abajo; el botón de estilo (Humo azul / Arcoíris) estaba en la esquina inferior derecha, encima del selector. */
+.nx-banner{height:auto!important;min-height:132px;max-height:none;align-items:center}
+.nx-banner .opt{flex:none;align-self:center;max-height:calc(100% - 4px);overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;gap:4px!important;padding:9px 12px!important}
+.nx-banner .opt select[data-o=nmodel]{margin:2px 0 4px!important;height:26px;border-radius:13px;padding:0 10px}
+.nx-banner .opt .r{min-height:22px}
+.nx-banner .opt a{margin-top:0}
+.nx-banner .tx{min-width:0;overflow:hidden}
+.nx-banner .tx .btns{flex-wrap:wrap}
+.nx-banner>.nx-fx-btn{right:auto;left:auto;bottom:10px;inset-inline-end:calc(230px + 30px)}
+@media (max-width:980px){.nx-banner>.nx-fx-btn{inset-inline-end:12px}}
+@media (max-height:760px){.nx-banner{min-height:112px}.nx-banner .opt{max-height:190px}}
+
+/* ---------- barra superior del chat: nada se aplasta ni queda debajo del panel Código ----------
+ * Antes: con poco ancho (p. ej. 1366 px con el panel abierto) el selector Nexo/Operador se encogía hasta 0 px y
+ * «Chat rápido»/«Nuevo chat» quedaban cortados. Ahora los botones pasan a solo icono por tramos de ancho. */
+.view>.nx-chatbar{overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+.view>.nx-chatbar::-webkit-scrollbar{display:none}
+.nx-chatbar>*{flex-shrink:0}
+.nx-chatbar>.sp{flex:1 1 0;min-width:0}
+.nx-chatbar .ags{flex:none;overflow:visible}
+/* clases de ancho (lt1120, lt980…) que pone nexo-look.js según el ancho real de cada caja */
+.nx-chatbar.lt1120 .pill.n2{display:none}
+.nx-chatbar.lt980 .ag:not(.on)>span{display:none}
+.nx-chatbar.lt980 .ag:not(.on){padding:0 5px!important}
+.nx-chatbar.lt980 .pill.q>span,.nx-chatbar.lt980 .pill.v>span{display:none}
+.nx-chatbar.lt980 .pill.q,.nx-chatbar.lt980 .pill.v{padding:0 10px}
+.nx-chatbar.lt820 .con:not(.on):not(.mcp){display:none}
+.nx-chatbar.lt820 .ag>span{display:none}
+.nx-chatbar.lt820 .ag{padding:0 5px!important}
+.nx-chatbar.lt820 .pill[data-cb=new]{font-size:0;gap:0;padding:0 10px}
+.nx-chatbar.lt820 .pill[data-cb=new] svg{margin:0}
+.nx-chatbar.lt640 .ctx>span{display:none}
+.nx-chatbar.lt640 .cons{display:none}
+
+/* pestañas del panel Código: que quepan las cinco */
+.nxc-panel nav{scrollbar-width:none}
+.nxc-panel nav button{padding:0 8px;gap:5px}
+.nxc-panel.lt430 nav button:not(.on)>span{display:none}
+.nxc-panel.lt430 nav button{padding:0 9px}
+
+/* ---------- chat estrecho (ventana pequeña o panel Código abierto) ---------- */
+.chat-main .chat-header{min-width:0}
+.chat-main .chat-header .title-edit{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-main .chat-header>*:not(.title-edit):not(.grow){flex-shrink:0}
+.chat-main.lt720 .chat-header .seg button{font-size:0;gap:0;padding:0 8px}
+.chat-main.lt720 .chat-header .seg button svg{margin:0}
+.chat-main.lt720 .chat-header>.small.faint{display:none}
+.chat-main .nx-route{min-width:0}
+.chat-main .nx-route .tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-main .nx-route>button{flex-shrink:0}
+.chat-main.lt720 .nx-route>button>span{display:none}
+.chat-main.lt720 .nx-banner .opt{display:none}
+.chat-main.lt720 .nx-banner>.nx-fx-btn{inset-inline-end:12px}
+.chat-main.lt560 .nx-banner .orbph{width:60px;height:60px}
+.chat-main.lt560 .nx-banner .btns button>span,.chat-main.lt560 .nx-banner canvas.mt{display:none}
+.chat-main.lt560 .nx-banner>.nx-fx-btn::after{display:none}
+
+/* ventana estrecha: el panel Código flota sobre el chat en vez de empujarlo (si no, al chat le quedan <400 px) */
+@media (max-width:1180px){
+  body.nxc-open main.main{margin-right:0!important}
+  .nxc-panel{box-shadow:-24px 0 60px #000a}
+}

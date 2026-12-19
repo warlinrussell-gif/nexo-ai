@@ -1882,7 +1882,7 @@ void main(){
         S.t += dt;
         let target = S.level;
         if (S.mode !== 'off' && !S.paused) {
-          if (S.status === 'speaking') target = 0.35 + 0.3 * Math.abs(Math.sin(S.t * 7.3) * Math.sin(S.t * 3.1 + 1));
+          if (S.status === 'speaking') { const tl = ui().tts?.level; target = typeof tl === 'number' && ui().tts?.src ? 0.12 + Math.min(1, tl * 1.5) * 0.8 : 0.35 + 0.3 * Math.abs(Math.sin(S.t * 7.3) * Math.sin(S.t * 3.1 + 1)); }
           else if (S.status === 'thinking' || S.status === 'transcribing') target = 0.18 + 0.1 * Math.sin(S.t * 4);
         }
         S.smooth += (target - S.smooth) * Math.min(1, dt * 12);

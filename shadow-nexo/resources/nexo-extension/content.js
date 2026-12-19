@@ -136,19 +136,7 @@ window.__nexo = {
     if (cur !== want) { e.click(); return true; }
     return false;
   },
-  scroll(dir, amount) {
-    // Muchas webs (Gmail, paneles, chats) desplazan un contenedor interior, no la ventana
-    const horiz = dir === 'left' || dir === 'right', sign = dir === 'up' || dir === 'left' ? -1 : 1, n = Math.max(1, Math.round(amount) || 1);
-    const can = (el) => { if (!el || el === document.body || el === document.documentElement) return false; const st = getComputedStyle(el); const ov = horiz ? st.overflowX : st.overflowY; return /(auto|scroll|overlay)/.test(ov) && (horiz ? el.scrollWidth > el.clientWidth + 8 : el.scrollHeight > el.clientHeight + 8); };
-    const root = document.scrollingElement || document.documentElement;
-    const winCan = horiz ? root.scrollWidth > innerWidth + 8 : root.scrollHeight > innerHeight + 8;
-    let target = null;
-    if (!winCan) { let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2); while (el && !can(el)) el = el.parentElement || el.getRootNode()?.host || null; target = el; }
-    const step = sign * n * 0.85;
-    if (target) target.scrollBy({ [horiz ? 'left' : 'top']: step * (horiz ? target.clientWidth : target.clientHeight), behavior: 'instant' });
-    else window.scrollBy({ [horiz ? 'left' : 'top']: step * (horiz ? innerWidth : innerHeight), behavior: 'instant' });
-    return true;
-  },
+  scroll(dir, amount) { return window.__nexoScroll(dir, amount); },
   hasText(t) { return (document.body?.innerText || '').toLowerCase().includes(String(t).toLowerCase()); },
   press(key) {
     const e = document.activeElement || document.body;

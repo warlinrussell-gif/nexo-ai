@@ -18,6 +18,15 @@ export class Obscura {
 
   base() { return String(this.getConfig().obscuraUrl || 'http://127.0.0.1:3000').replace(/\/$/, ''); }
 
+  /** Arranca `obscura serve` si el servidor local no está activo (antes el modelo se quedaba sin navegador sigiloso). */
+  async arrancarServidor() {
+    const exe = this.exe(); if (!exe) return;
+    let u; try { u = new URL(this.base()); } catch { return; }
+    if (!/^(127.0.0.1|localhost)$/.test(u.hostname)) return;
+    try { this.servidor = spawn(exe, ['serve', '--port', u.port || '3000', '--stealth'], { cwd: path.dirname(exe), windowsHide: true, stdio: 'ignore' }); this.servidor.on('error', () => { }); this.servidor.unref?.(); } catch { return; }
+    for (let i = 0; i < 20 && !(await this.vivo()); i++) await new Promise((r) => setTimeout(r, 400));
+  }
+
   async vivo() {
     try { const r = await fetch(this.base() + '/json/version', { signal: AbortSignal.timeout(1500) }); return r.ok; } catch { return false; }
   }
@@ -70,6 +79,7 @@ export class Obscura {
   // ───────── Vista previa (sesión CDP persistente) ─────────
   async abrirSesion() {
     if (this.sesion) return this.sesion;
+    if (!(await this.vivo())) await this.arrancarServidor();
     if (!(await this.vivo())) throw new Error(`Obscura no responde en ${this.base()}.`);
     const info = await (await fetch(this.base() + '/json/version')).json().catch(() => ({}));
     const wsUrl = info.webSocketDebuggerUrl || this.base().replace(/^http/, 'ws') + '/devtools/browser';

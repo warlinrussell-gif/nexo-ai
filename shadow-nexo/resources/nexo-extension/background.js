@@ -103,8 +103,10 @@ async function page(name, args) {
   const t = await getTab(false);
   if (/^(chrome|edge|about|chrome-extension):/.test(t.url || '') && name !== 'ping') throw new Error('Esta página del navegador no se puede controlar. Navega a una web normal.');
   await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ['read.js', 'content.js'] });
-  const [r] = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: (n, a) => window.__nexo[n](...a), args: [name, args] });
-  return r?.result;
+  // El error se devuelve como dato: si no, Chrome lo traga y parece que la acción se hizo
+  const [r] = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: async (n, a) => { try { return { v: await window.__nexo[n](...a) }; } catch (e) { return { err: String(e?.message || e) }; } }, args: [name, args] });
+  if (r?.result?.err) throw new Error(r.result.err);
+  return r?.result?.v;
 }
 
 // Eventos reales (de confianza) vía el depurador de Chrome: muchas webs (Flow, Gmail…) ignoran los clics simulados.
@@ -125,6 +127,12 @@ const KEYS = { Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab'], Escape: [27, 'Escape
 
 async function handle(op, a) {
   switch (op) {
+    case 'upload': {
+      const r = await dbg('Runtime.evaluate', { expression: String(a.expr) });
+      if (!r?.result?.objectId) throw new Error('No hay ningún selector de archivos en la página. Pulsa antes el botón de subir/añadir imagen y repite.');
+      await dbg('DOM.setFileInputFiles', { files: a.files, objectId: r.result.objectId });
+      return true;
+    }
     case 'ping': return { version: chrome.runtime.getManifest().version };
     case 'reload': setTimeout(() => chrome.runtime.reload(), 250); return true; // Nexo copió una versión nueva a la carpeta de la extensión
     case 'navigate': {
@@ -178,7 +186,7 @@ async function handle(op, a) {
       const t = await getTab();
       const [r] = await chrome.scripting.executeScript({ target: { tabId: t.id }, world: 'MAIN', args: [a.script], func: (code) => { try { return JSON.stringify((0, eval)(code)) ?? 'undefined'; } catch (e) { return 'Error: ' + e.message + ' (la página puede bloquear eval)'; } } });
       // Si la página bloquea eval (CSP), se evalúa por el depurador de Chrome, que no depende de ella
-      if (typeof r?.result === 'string' && /^Error: .*(unsafe-eval|Content Security Policy|EvalError|Refused to evaluate)/i.test(r.result)) {
+      if (typeof r?.result === 'string' && /^Error: .*(unsafe-eval|Content Security Policy|EvalError|Refused to evaluate|Trusted Type)/i.test(r.result)) {
         try {
           const v = await dbg('Runtime.evaluate', { expression: String(a.script), returnByValue: true, awaitPromise: true, userGesture: true });
           if (v?.exceptionDetails) return 'Error: ' + (v.exceptionDetails.exception?.description || v.exceptionDetails.text || 'excepción');

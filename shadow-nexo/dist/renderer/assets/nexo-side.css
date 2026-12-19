@@ -1,0 +1,98 @@
+/* Shadow Nexo · barra lateral compacta (nexo-side.js). Conserva el contenedor de cristal, el acento y los fondos de la piel. */
+body.nxs-on .side>.sidebar-search,body.nxs-on .side>.side-new,body.nxs-on .side>.side-nav,body.nxs-on .side>.side-section,body.nxs-on .side>.chat-list,body.nxs-on .side>.nx-orb-card{display:none!important}
+body.nxs-on .side{display:flex;flex-direction:column}
+body.nxs-on .side-top{flex:none}
+.nxs svg,.nxs-menu svg,.nxs-gear svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.nxs{flex:1;min-height:0;display:flex;flex-direction:column;padding:2px 8px 0}
+
+/* acciones de arriba */
+.nxs-acts{flex:none;display:flex;flex-direction:column;gap:1px;padding-bottom:8px}
+.nxs-a{display:flex;align-items:center;gap:10px;height:30px;padding:0 9px;border:0;border-radius:8px;background:none;color:var(--text-2);
+  font:inherit;font-size:13.5px;font-weight:500;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;transition:background .12s,color .12s}
+.nxs-a:hover{background:var(--hover);color:var(--text)}
+.nxs-a.on{background:var(--active);color:var(--text)}
+.nxs-a span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.nxs-a .chv{display:flex;opacity:.6}
+.nxs-a .chv svg{width:13px;height:13px;transition:transform .15s}
+.nxs-a .chv.up svg{transform:rotate(180deg)}
+.nxs-a svg{opacity:.9}
+.nxs-more{display:flex;flex-direction:column;gap:1px;margin:1px 0 2px}
+.nxs-a.sub{padding-left:22px;font-size:13px;color:var(--muted)}
+.nxs-a.sub svg{width:15px;height:15px;padding:0!important;border:0!important;background:none!important;box-shadow:none!important}
+
+/* lista de chats */
+.nxs-list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;margin:0 -4px;padding:0 4px 10px;scrollbar-width:thin;scrollbar-color:var(--border-strong) transparent}
+.nxs-list::-webkit-scrollbar{width:6px}
+.nxs-list::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:3px}
+.nxs-list::-webkit-scrollbar-track{background:transparent}
+.nxs-sec{margin-top:6px}
+.nxs-h{display:flex;align-items:center;gap:5px;width:100%;height:26px;padding:0 9px;border:0;background:none;color:var(--faint);font:inherit;font-size:12px;font-weight:500;cursor:pointer;text-align:left}
+.nxs-h:hover{color:var(--muted)}
+.nxs-h span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nxs-h small{font-size:11px;color:var(--faint);opacity:.8}
+.nxs-h i{display:flex;opacity:.8}
+.nxs-h i svg{width:12px;height:12px;transition:transform .15s}
+.nxs-sec.closed .nxs-h i svg{transform:rotate(-90deg)}
+.nxs-row{position:relative;display:flex;align-items:center;gap:4px;height:30px;padding:0 4px 0 calc(4px + var(--lv,0) * 18px);border-radius:8px;
+  color:var(--text-2);font-size:13.5px;cursor:pointer;user-select:none}
+.nxs-row:hover{background:var(--hover);color:var(--text)}
+.nxs-row.on{background:var(--active);color:var(--text)}
+.nxs-row .tw{flex:none;width:18px;height:22px;display:flex;align-items:center;justify-content:center;border:0;background:none;color:var(--faint);padding:0;border-radius:5px;cursor:pointer}
+.nxs-row button.tw:hover{color:var(--text);background:var(--hover)}
+.nxs-row .tw svg{width:13px;height:13px;transition:transform .15s}
+.nxs-row .tw.open svg{transform:rotate(90deg)}
+.nxs-row .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:none}
+.nxs-row.editing{background:var(--surface-2)}
+.nxs-row.editing .t{text-overflow:clip;color:var(--text);cursor:text;user-select:text}
+.nxs-row .dot{flex:none;width:7px;height:7px;border-radius:50%;margin:0 6px}
+.nxs-row .dot.new{background:#f59e0b;box-shadow:0 0 6px #f59e0b99}
+.nxs-row .dot.run{background:#3b82f6;box-shadow:0 0 6px #3b82f6aa;animation:nxs-pulse 1.4s ease-in-out infinite}
+@keyframes nxs-pulse{50%{opacity:.35}}
+.nxs-row .mn{flex:none;display:none;width:24px;height:22px;align-items:center;justify-content:center;border:0;border-radius:6px;background:none;color:var(--muted);cursor:pointer;padding:0}
+.nxs-row .mn:hover{background:var(--hover);color:var(--text)}
+.nxs-row:hover .mn,.nxs-row.on .mn{display:flex}
+.nxs-row:hover .dot,.nxs-row.on .dot{margin-right:0}
+.nxs-row .av{flex:none;width:18px;height:18px;margin-right:4px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:11.5px;line-height:1;
+  background:color-mix(in oklab,var(--c,var(--accent)) 28%,transparent)}
+.nxs-row .av.g{background:var(--surface-3);color:var(--muted)}
+.nxs-row .av.g svg{width:12px;height:12px}
+.nxs-row.bot .t{font-size:13px}
+.nxs-empty{padding:10px 9px;color:var(--faint);font-size:12.5px}
+
+/* menú del chat */
+.nxs-menu{position:fixed;z-index:9002;width:220px;padding:5px;border-radius:12px;background:var(--surface);border:1px solid var(--border-strong);box-shadow:0 18px 50px #0008;color:var(--text);font-size:13px}
+.nxs-menu button{display:flex;align-items:center;gap:10px;width:100%;height:32px;padding:0 9px;border:0;border-radius:8px;background:none;color:var(--text-2);font:inherit;cursor:pointer;text-align:left}
+.nxs-menu button:hover{background:var(--hover);color:var(--text)}
+.nxs-menu button.danger:hover{color:var(--red,#e05d4f);background:color-mix(in oklab,var(--red,#e05d4f) 12%,transparent)}
+.nxs-menu .sep{height:1px;margin:4px 6px;background:var(--border)}
+
+/* pie: perfil + rueda de ajustes */
+body.nxs-on .side-foot{flex:none;display:flex;align-items:center;gap:4px}
+body.nxs-on .side-foot>*:first-child{flex:1;min-width:0}
+.nxs-gear{flex:none;width:30px;height:30px;display:flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:none;color:var(--muted);cursor:pointer}
+.nxs-gear:hover{background:var(--hover);color:var(--text)}
+
+/* barra plegada: solo iconos */
+.side.nxs-mini .nxs{padding:2px 6px 0}
+.side.nxs-mini .nxs-a{justify-content:center;padding:0;width:36px;margin:0 auto}
+.side.nxs-mini .nxs-a span,.side.nxs-mini .nxs-a .chv,.side.nxs-mini .nxs-list,.side.nxs-mini .nxs-a.sub{display:none}
+.side.nxs-mini .nxs-more{display:none}
+.side.nxs-mini .nxs-gear{display:none}
+.nxs-row .t b{font-weight:500}
+.nxs-row .t small{font-size:11.5px;color:var(--faint);margin-left:4px}
+
+/* buscador dentro de la barra */
+.nxs-find{flex:none;display:flex;align-items:center;gap:8px;height:32px;margin:0 0 6px;padding:0 6px 0 10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border-strong);color:var(--muted)}
+.nxs-find[hidden]{display:none}
+.nxs-find:focus-within{border-color:color-mix(in oklab,var(--accent) 55%,var(--border-strong))}
+.nxs-find input{flex:1;min-width:0;height:100%;border:0;outline:0;background:none;color:var(--text);font:inherit;font-size:13.5px}
+.nxs-find input::placeholder{color:var(--faint)}
+.nxs-find .x{flex:none;width:22px;height:22px;display:flex;align-items:center;justify-content:center;border:0;border-radius:6px;background:none;color:var(--faint);cursor:pointer;padding:0}
+.nxs-find .x:hover{background:var(--hover);color:var(--text)}
+.nxs-find .x svg{width:13px;height:13px}
+.nxs-h.nolink{cursor:default}
+.nxs-row:focus{outline:none;background:var(--hover);color:var(--text)}
+.nxs-row .ws{flex:none;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--faint);margin-left:6px}
+.nxs-a.deep{width:100%;margin-top:6px;color:var(--muted);font-weight:400}
+.side.nxs-mini .nxs-find{display:none}
+.nxs-a{font-weight:400}

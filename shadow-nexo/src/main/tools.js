@@ -32,6 +32,17 @@ function expand(p, cwd) {
 }
 
 const bgProcs = new Map();
+/** Procesos lanzados con run_command background=true (para /tasks y el panel de tareas). */
+export function backgroundList() {
+  return [...bgProcs.entries()].map(([pid, p]) => ({ pid, command: p.command, running: p.running !== false, code: p.code ?? null, log: p.log, startedAt: p.startedAt || null, chatId: p.chatId || null }));
+}
+/** Detiene un proceso en segundo plano. */
+export function backgroundKill(pid) {
+  const p = bgProcs.get(Number(pid));
+  if (!p) return false;
+  try { if (process.platform === 'win32') spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }); else process.kill(-Number(pid)); } catch { try { process.kill(Number(pid)); } catch { } }
+  return true;
+}
 
 function shellCmd(command) {
   if (isWin) return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; ${command}`]];
@@ -187,6 +198,17 @@ export function builtinTools(ctx) {
     if (st.isDirectory()) throw new Error('Es una carpeta; usa list_directory');
     const ext = path.extname(p).toLowerCase();
     if (IMG_EXT[ext]) { const data = (await fsp.readFile(p)).toString('base64'); return { text: `Imagen ${path.basename(p)} (${fmtSize(st.size)})`, images: [{ data, mime: IMG_EXT[ext] }] }; }
+    if (ext === '.ipynb' && st.size < 20e6) {
+      // Cuadernos Jupyter: celdas con su número e id y las salidas de texto (como Claude Code)
+      const nb = JSON.parse(await fsp.readFile(p, 'utf8'));
+      readStamps.set(p, st.mtimeMs);
+      const src = (s) => (Array.isArray(s) ? s.join('') : String(s || ''));
+      const cells = (nb.cells || []).map((cell, i) => {
+        const outs = (cell.outputs || []).map((o) => o.text ? src(o.text) : o.data?.['text/plain'] ? src(o.data['text/plain']) : o.ename ? `${o.ename}: ${o.evalue}` : o.data?.['image/png'] ? '[imagen]' : '').filter(Boolean).join('\n');
+        return `── celda ${i} · ${cell.cell_type}${cell.id ? ` · id=${cell.id}` : ''}${cell.execution_count != null ? ` · [${cell.execution_count}]` : ''}\n${src(cell.source)}${outs ? `\n── salida:\n${truncate(outs, 3000)}` : ''}`;
+      });
+      return truncate(`Cuaderno ${path.basename(p)} · ${cells.length} celdas · lenguaje ${nb.metadata?.kernelspec?.language || nb.metadata?.language_info?.name || '?'}\n\n${cells.join('\n\n')}`, Math.max(4000, (c?.maxChars || 120000) - 300));
+    }
     if (st.size > 20e6) throw new Error('Archivo demasiado grande para leerlo entero (' + fmtSize(st.size) + '). Usa run_command para procesarlo.');
     const buf = await fsp.readFile(p);
     readStamps.set(p, st.mtimeMs);
@@ -220,6 +242,38 @@ export function builtinTools(ctx) {
     if (a.append) await fsp.appendFile(p, a.content); else await fsp.writeFile(p, a.content);
     await stamp(p);
     return `Archivo ${a.append ? 'actualizado' : 'guardado'}: ${p} (${fmtSize(Buffer.byteLength(a.content))})`;
+  });
+  add('files', 'write', 'notebook_edit', 'Edita una celda de un cuaderno Jupyter (.ipynb): reemplaza su contenido, inserta una celda nueva o la borra. Identifica la celda con cell_id o cell_number (0 = primera). Para insertar, la nueva va DESPUÉS de la indicada (o al principio si no indicas ninguna).', {
+    path: { type: 'string' }, cell_id: { type: 'string' }, cell_number: { type: 'integer' }, new_source: { type: 'string' }, cell_type: { type: 'string', enum: ['code', 'markdown'] }, edit_mode: { type: 'string', enum: ['replace', 'insert', 'delete'], description: 'Por defecto replace' }
+  }, ['path'], async (a, c) => {
+    const p = expand(a.path, cwdDefault());
+    await assertFresh(p);
+    const nb = JSON.parse(await fsp.readFile(p, 'utf8'));
+    nb.cells = nb.cells || [];
+    const mode = a.edit_mode || 'replace';
+    let idx = a.cell_id ? nb.cells.findIndex((x) => x.id === a.cell_id) : (Number.isInteger(a.cell_number) ? a.cell_number : -1);
+    if ((a.cell_id || Number.isInteger(a.cell_number)) && (idx < 0 || idx >= nb.cells.length)) throw new Error(`No existe la celda ${a.cell_id || a.cell_number} (el cuaderno tiene ${nb.cells.length})`);
+    const lines = (t) => String(t ?? '').split(/(?<=\n)/);
+    await c.checkpoint?.(p);
+    let msg;
+    if (mode === 'delete') {
+      if (idx < 0) throw new Error('Indica cell_id o cell_number para borrar');
+      nb.cells.splice(idx, 1); msg = `Celda ${idx} borrada`;
+    } else if (mode === 'insert') {
+      const type = a.cell_type || 'code';
+      const cell = { cell_type: type, id: Math.random().toString(36).slice(2, 10), metadata: {}, source: lines(a.new_source), ...(type === 'code' ? { execution_count: null, outputs: [] } : {}) };
+      nb.cells.splice(idx + 1, 0, cell); msg = `Celda ${type} insertada en la posición ${idx + 1} (id=${cell.id})`;
+    } else {
+      if (idx < 0) throw new Error('Indica cell_id o cell_number para reemplazar');
+      const cell = nb.cells[idx];
+      cell.source = lines(a.new_source);
+      if (a.cell_type && a.cell_type !== cell.cell_type) { cell.cell_type = a.cell_type; if (a.cell_type === 'code') { cell.outputs = []; cell.execution_count = null; } else { delete cell.outputs; delete cell.execution_count; } }
+      else if (cell.cell_type === 'code') { cell.outputs = []; cell.execution_count = null; }
+      msg = `Celda ${idx} reemplazada`;
+    }
+    await fsp.writeFile(p, JSON.stringify(nb, null, 1) + '\n');
+    await stamp(p);
+    return `${msg} en ${p} (${nb.cells.length} celdas)`;
   });
   add('files', 'write', 'edit_file', 'Edita un archivo reemplazando un fragmento exacto de texto por otro. old_text debe ser único salvo que replace_all=true.', {
     path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' }
@@ -582,9 +636,14 @@ export function builtinTools(ctx) {
       const fd = fs.openSync(log, 'a');
       const child = spawn(bin, args, { cwd, detached: !isWin, windowsHide: true, stdio: ['ignore', fd, fd] });
       try { fs.closeSync(fd); } catch { /* el hijo conserva su copia */ }
-      const info = { command: a.command, log, running: true };
+      const info = { command: a.command, log, running: true, startedAt: Date.now(), chatId: ctx.chatId || null };
       bgProcs.set(child.pid, info);
-      child.on('exit', (code) => { info.running = false; info.code = code; });
+      const pid = child.pid;
+      child.on('exit', (code) => {
+        info.running = false; info.code = code;
+        // Avisar al chat (como Claude Code): el modelo se entera cuando termina el proceso
+        try { ctx.onBackgroundExit?.({ pid, command: a.command, code, log }); } catch { }
+      });
       child.unref();
       return `Proceso en segundo plano iniciado (PID ${child.pid}). Lee su salida con process_output(pid=${child.pid}).`;
     }
@@ -718,11 +777,17 @@ export function builtinTools(ctx) {
     return `${p.running === false ? `Terminado (código ${p.code})` : 'En ejecución'} · ${p.command}\n\n${lines.slice(-Math.min(1000, a.lines || 80)).join('\n') || '(sin salida todavía)'}`;
   });
   add('system', 'read', 'clipboard_read', 'Lee el texto del portapapeles (o la imagen, si hay).', {}, [], async () => {
-    const img = clipboard.readImage();
-    if (!img.isEmpty()) return { text: 'Imagen del portapapeles', images: [{ data: img.toJPEG(85).toString('base64'), mime: 'image/jpeg' }] };
-    return clipboard.readText() || '(portapapeles vacío)';
+    // Electron 45: el portapapeles es asíncrono y las imágenes se leen como «items» (como en la web)
+    if (clipboard.readImage) { const img = clipboard.readImage(); if (!img.isEmpty()) return { text: 'Imagen del portapapeles', images: [{ data: img.toJPEG(85).toString('base64'), mime: 'image/jpeg' }] }; }
+    else {
+      for (const it of await clipboard.read().catch(() => [])) {
+        const type = (it.types || []).find((t) => t === 'image/png' || t === 'image/jpeg');
+        if (type) { const blob = await it.getType(type); return { text: 'Imagen del portapapeles', images: [{ data: Buffer.from(await blob.arrayBuffer()).toString('base64'), mime: type }] }; }
+      }
+    }
+    return (await clipboard.readText()) || '(portapapeles vacío)';
   });
-  add('system', 'write', 'clipboard_write', 'Copia texto al portapapeles.', { text: { type: 'string' } }, ['text'], async (a) => { clipboard.writeText(a.text); return 'Copiado al portapapeles'; });
+  add('system', 'write', 'clipboard_write', 'Copia texto al portapapeles.', { text: { type: 'string' } }, ['text'], async (a) => { await clipboard.writeText(String(a.text ?? '')); return 'Copiado al portapapeles'; });
   add('system', 'read', 'notify', 'Muestra una notificación del sistema al usuario.', { title: { type: 'string' }, body: { type: 'string' } }, ['title'], async (a) => { new Notification({ title: a.title, body: a.body || '' }).show(); return 'Notificación mostrada'; });
 
   // ─── Control del ordenador ───
@@ -806,7 +871,17 @@ export function builtinTools(ctx) {
   // ─── Plan (siempre disponible) ───
   add('core', 'read', 'update_plan', 'Muestra/actualiza la lista de pasos de la tarea actual para que el usuario vea el progreso. Úsalo en tareas de 3+ pasos.', {
     items: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, status: { type: 'string', enum: ['pending', 'in_progress', 'done'] } }, required: ['text', 'status'] } }
-  }, ['items'], async (a, c) => { c.emitPlan?.(a.items || []); return 'Plan actualizado'; });
+  }, ['items'], async (a, c) => {
+    let items = a.items; if (typeof items === 'string') { try { items = JSON.parse(items); } catch { items = items.split('\n'); } }
+    const STATUS = { completed: 'done', complete: 'done', hecho: 'done', 'in-progress': 'in_progress', active: 'in_progress' };
+    items = (Array.isArray(items) ? items : []).map((it) => (typeof it === 'string' ? { text: it, status: 'pending' } : { text: String(it.text || it.content || it.step || ''), status: STATUS[it.status] || it.status || 'pending' })).filter((it) => it.text.trim());
+    if (!items.length) throw new Error('Indica items: [{text, status}] con todos los pasos de la tarea.');
+    if (!items.some((it) => it.status === 'in_progress')) { const n = items.find((it) => it.status === 'pending'); if (n) n.status = 'in_progress'; }
+    c.emitPlan?.(items);
+    const done = items.filter((it) => it.status === 'done').length;
+    const next = items.find((it) => it.status === 'in_progress');
+    return next ? `Plan: ${done}/${items.length} hechos. Haz ahora: «${next.text}». Cuando termine, vuelve a llamar update_plan marcándolo done.` : `Plan completado (${done}/${items.length}). Responde al usuario.`;
+  });
 
   // ─── Preguntar al usuario ───
   if (ctx.askUser) {

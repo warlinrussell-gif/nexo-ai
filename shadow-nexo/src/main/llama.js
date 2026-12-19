@@ -145,6 +145,9 @@ class LlamaManager extends EventEmitter {
     if (!rt) throw new Error('El motor local (llama.cpp) no está instalado. Ve a Modelos → Motor para instalarlo con un clic.');
     const s = this.getSettings();
     const ms = model.settings || {};
+    // Motor rápido opcional (RustingStrata) para los modelos MoE que no caben en VRAM; si falla al cargar se usa llama.cpp
+    const rs = s.rusting;
+    const useRs = !!(rs?.enabled && rs.exe && fs.existsSync(rs.exe) && plan.mode !== 'cpu' && ms.engine !== 'llama' && new RegExp(rs.models || 'qwen4', 'i').test(model.id));
     const help = await this.serverFlags(rt.serverPath);
     const has = (f) => help.includes(f);
     const port = await freePort(39300 + this.instances.size * 3);
@@ -153,7 +156,7 @@ class LlamaManager extends EventEmitter {
     const args = ['-m', model.path, '--host', '127.0.0.1', '--port', String(port), '-c', String(plan.ctx), '-t', String(threads)];
     if (rt.backend !== 'cpu' && plan.mode !== 'cpu') args.push('-ngl', String(plan.mode === 'gpu' || plan.mode === 'moe' ? 999 : plan.gpuLayers));
     else args.push('-ngl', '0');
-    if (plan.mode === 'moe' && plan.cpuMoeLayers > 0 && has('--n-cpu-moe')) args.push('--n-cpu-moe', String(plan.cpuMoeLayers));
+    if (plan.mode === 'moe' && plan.cpuMoeLayers > 0 && has('--n-cpu-moe') && !/--n-cpu-moe/.test(ms.extraArgs || '')) args.push('--n-cpu-moe', String(plan.cpuMoeLayers));
     if (has('--jinja')) args.push('--jinja');
     if (model.mmproj && ms.vision !== false && has('--mmproj')) args.push('--mmproj', model.mmproj);
     if (has('--no-webui')) args.push('--no-webui');
@@ -169,24 +172,28 @@ class LlamaManager extends EventEmitter {
     // bajaba el prefill un 40% sin ganar nada, así que se deja el ubatch por defecto.)
     if (has('--parallel')) args.push('--parallel', String(s.parallel || 1));
     if (has('--metrics')) args.push('--metrics');
+    // Reutiliza la caché del prompt aunque cambie un trozo del medio (menos reprocesado en cada paso)
+    if (has('--cache-reuse')) args.push('--cache-reuse', '256');
     if (ms.extraArgs) args.push(...String(ms.extraArgs).split(/\s+/).filter(Boolean));
 
     const inst = {
       id: model.id, name: model.name, port, status: 'loading', plan, ctx: plan.ctx, startedAt: Date.now(), lastUsed: Date.now(),
-      busy: 0, logs: [], mmproj: model.mmproj, error: null, progress: 0, backend: rt.backend, args
+      busy: 0, logs: [], mmproj: model.mmproj, error: null, progress: 0, backend: rt.backend, args, origPlan: plan
     };
     this.instances.set(model.id, inst);
     this.emitChange();
 
     inst.readyPromise = (async () => {
-      const tryStart = async (argv) => {
-        const proc = spawn(rt.serverPath, argv, { cwd: require_dirname(rt.serverPath), windowsHide: true, env: { ...process.env } });
+      const tryStart = async (argv, exe = rt.serverPath, env = {}, ready = null) => {
+        const proc = spawn(exe, argv, { cwd: require_dirname(exe), windowsHide: true, env: { ...process.env, ...env } });
+        let isReady = false;
         inst.proc = proc;
         const onData = (d) => {
           const txt = d.toString();
           for (const line of txt.split(/\r?\n/)) {
             if (!line.trim()) continue;
             inst.logs.push(line); if (inst.logs.length > 400) inst.logs.shift();
+            if (ready && ready.test(line)) isReady = true;
             const m = /load_tensors:.*?(\d+)%/.exec(line) || /loading.*?(\d+(?:\.\d+)?)%/.exec(line);
             if (m) { inst.progress = +m[1]; this.emitChange(); }
           }
@@ -200,7 +207,8 @@ class LlamaManager extends EventEmitter {
         const deadline = Date.now() + 10 * 60e3;
         while (Date.now() < deadline) {
           if (exited) return { ok: false, code: exitCode };
-          try {
+          if (ready) { if (isReady) return { ok: true }; }
+          else try {
             const r = await fetch(`http://127.0.0.1:${port}/health`);
             if (r.ok) return { ok: true };
           } catch { }
@@ -211,7 +219,21 @@ class LlamaManager extends EventEmitter {
       // ¿El fallo parece falta de memoria de la GPU? (CUDA out of memory, cudaMalloc, alloc fallida…)
       const oomRe = /out of memory|cudaMalloc|failed to allocate|unable to allocate|CUDA error|ErrorOutOfDeviceMemory|not enough memory|cudaMemcpy|alloc.{0,20}fail/i;
       const looksOom = () => oomRe.test(inst.logs.slice(-80).join('\n'));
-      let r = await tryStart(args);
+      let r;
+      if (useRs) {
+        const rsArgs = ['serve', '--model', model.path, '--alias', String(model.name || 'local'), '--addr', `127.0.0.1:${port}`, '--gpu', '--ctx', String(plan.ctx), '--kv', 'q8', '--chunk', String(rs.chunk || 1024), '--mtp', String(rs.mtp ?? 1), '--parallel', '1', '--no-webui', '--mmproj', model.mmproj && ms.vision !== false ? model.mmproj : 'none'];
+        const env = rs.nvrtc ? { STRATA_NVRTC: rs.nvrtc, PATH: `${require_dirname(rs.nvrtc)};${process.env.PATH || ''}` } : {};
+        inst.logs.push('--- Motor RustingStrata ---');
+        r = await tryStart(rsArgs, rs.exe, env, /\bloaded /);
+        if (r.ok) { inst.engine = 'rustingstrata'; inst.args = rsArgs; }
+        else {
+          try { await killTree(inst.proc); } catch { }
+          const why = inst.logs.slice(-3).join(' ').slice(0, 300);
+          inst.logs.push('--- RustingStrata no arrancó: se usa llama.cpp ---');
+          this.emit('warn', `El motor rápido (RustingStrata) no arrancó; se usa llama.cpp. ${why}`);
+        }
+      }
+      if (!r?.ok) r = await tryStart(args);
       // 1) Sin VRAM suficiente (otras apps usan la GPU): bajar capas en GPU y mantener el MISMO contexto, antes de caer a CPU.
       if (!r.ok && !r.timeout && plan.mode !== 'cpu' && rt.backend !== 'cpu' && looksOom()) {
         const nglIdx = args.indexOf('-ngl');
@@ -250,7 +272,7 @@ class LlamaManager extends EventEmitter {
         if (has('--jinja')) cpuArgs.push('--jinja');
         if (model.mmproj && ms.vision !== false && has('--mmproj')) cpuArgs.push('--mmproj', model.mmproj);
         r = await tryStart(cpuArgs);
-        if (r.ok) { inst.ctx = cpuCtx; inst.plan = { ...plan, mode: 'cpu', gpuLayers: 0, gpuBytes: 0, cpuBytes: (plan.cpuBytes || 0) + (plan.gpuBytes || 0), ctx: cpuCtx, reducedForVram: true }; }
+        if (r.ok) { inst.ctx = cpuCtx; inst.plan = { ...plan, mode: 'cpu', gpuLayers: 0, gpuBytes: 0, cpuBytes: (plan.cpuBytes || 0) + (plan.gpuBytes || 0), ctx: cpuCtx, reducedForVram: true }; this.emit('warn', `«${String(model.name || model.id).split(/[\/]/).pop().replace(/.gguf$/i, '')}» se cargó SOLO en CPU (contexto ${cpuCtx}) porque la GPU estaba ocupada. Irá lento: en cuanto haya VRAM libre y no lo uses, Nexo lo recargará solo en la GPU.`); }
       }
       if (!r.ok) {
         inst.status = 'error';
@@ -285,10 +307,28 @@ class LlamaManager extends EventEmitter {
   async stopAll() { await Promise.all([...this.instances.keys()].map((id) => this.stop(id))); }
 
   unloadIdle() {
+    this.retryGpuIfFree();
     const mins = this.getSettings().autoUnloadMinutes;
     if (!mins) return;
     for (const i of this.instances.values()) {
       if (!i.busy && i.status === 'ready' && Date.now() - i.lastUsed > mins * 60e3) this.stop(i.id);
+    }
+  }
+
+  /** Un modelo que cayó a CPU/GPU parcial por falta de VRAM se descarga cuando está libre y hay VRAM de sobra: la siguiente petición lo carga con el plan completo. */
+  retryGpuIfFree() {
+    for (const i of this.instances.values()) {
+      if (!i.plan?.reducedForVram || i.busy || i.status !== 'ready' || i._retrying || Date.now() - i.lastUsed < 30e3) continue;
+      if (Date.now() - (i.lastGpuCheck || 0) < 60e3) continue;
+      i.lastGpuCheck = Date.now();
+      i._retrying = true;
+      (async () => {
+        try {
+          const b = await this.budget(i.id);
+          const need = (i.origPlan?.gpuBytes || 0) + 0.5 * GiB;
+          if (b.hasGpu && b.vram >= need) { i.logs.push('--- VRAM libre de nuevo: se recarga en la GPU ---'); await this.stop(i.id); this.emit('warn', 'Había VRAM libre otra vez: el modelo se descargó para recargarlo en la GPU con todo su contexto (se carga en tu próximo mensaje).'); }
+        } catch { } finally { i._retrying = false; }
+      })();
     }
   }
 
